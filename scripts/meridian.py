@@ -10640,6 +10640,612 @@ def cmd_hr(a):
     jout(with_currency(["user"], lambda: hr_sources(refresh=a.refresh)))
 
 
+# ---- control coverage: "which assets are missing X" -------------------------------------------
+# Full design, the decisions and the measurements behind each rule: design/control-coverage.md.
+#
+# This is the most common question the tool gets, and the obvious way to answer it is wrong by a large
+# multiple. Meridian holds one asset record per data source, so "all assets minus assets with the
+# agent" counts every other representation of a covered machine as a gap. The rules that prevent it
+# were prose the model had to follow in five steps. Here they are code:
+#   * one deduplicated population, and every figure carries it as its denominator;
+#   * a source control is two counts inside that population (`in` and `not in`) that must add up to
+#     it, or no figure is given;
+#   * a field control divides by the records that carry the field, and says how many do not;
+#   * a control that could not be measured is a state with a reason. It is never a gap and never 0.
+CONTROL_POPULATION_LABEL = "Online Compute"
+# Below this share of the population reporting a field, no share is given: counts and a sentence only.
+CONTROL_SPARSE_FLOOR = 0.5
+CONTROLS = (("edr", "Endpoint protection", "source"),
+            ("mdm", "Device management", "source"),
+            ("vuln", "Vulnerability scanning", "source"),
+            ("encryption", "Disk encryption", "field"))
+# Which connectors are evidence of a control, by `bridge_name`. A fixed list for the reason
+# HR_BRIDGES is one: nothing in the API says it. Read from the live catalog on 2026-11-25:
+#   * there is no device-management group at all; those products sit in "Asset Management" beside
+#     inventory, discovery and remote-access tools;
+#   * "Endpoint Detection and Protection" and "Vulnerability Assessment" both hold products that are
+#     not that control (CONTROL_BRIDGES_EXCLUDED, each with its reason) and omit some that are.
+# The value is the connector's services that are evidence, for connectors read on a real stack, or
+# None where none has been. It matters: one endpoint-protection connector also ships a discovery
+# service listing machines it has seen, and on a real stack that service was on several times as
+# many records as the sensor service. Counting it would report unprotected machines as protected.
+# A connector with None has its enabled services assumed, and the output says so.
+CONTROL_BRIDGES = {
+    "edr": {
+        "bitdefender": None, "carbonblack": None, "check_point_harmony_endpoint": None,
+        "cisco_amp": None, "crowdstrike": ("crowdstrike_host",), "cybereason": None, "cylance": None,
+        "defender": None, "endgame": None, "f_secure": None, "fireeye": None, "fortiedr": None,
+        "jamf_protect": None, "kaspersky_security_center": None, "limacharlie": None, "lookout": None,
+        "malwarebytes": None, "mcafee_epo_inventory": None, "pan_xdr": None, "red_cloak": None,
+        "sentinelone": ("sentinelone_agent",), "sepm": None, "sophos_endpoint": None,
+        "sophos_mtr": None, "symantec_endpoint": None, "taegis_xdr": None, "trend_vision": None,
+        "trendmicro_worry": None, "wazuh": None, "webroot": None},
+    "mdm": {
+        "addigy": None, "altiris": None, "bigfix": None, "blackberry": None, "chrome_manager": None,
+        "citrix_endpoint_management": None, "ibm_maas360": None, "intune": ("intune_device",),
+        "ivanti_epm": None, "jamf_server": None, "jumpcloud": None, "kace": None,
+        "kandji": ("kandji_device",), "medc_inventory": None, "mobileiron_emm": None, "mosyle": None,
+        "samsung_knox": None, "sccm": None, "simplemdm": None, "soti": None, "workspace_one": None},
+    "vuln": {
+        "cybercns": None, "edgescan": None, "frontline": None, "greenbone_vulnerability": None,
+        "qualys_host": None, "rapid7": None, "rapid7_ivm": None, "rapid7_nexpose": None,
+        "taegis_vdr": None, "tenable_io": ("tenable_asset", "tenable_scan", "tenable_agent"),
+        "tenable_sc": None},
+}
+# Catalog entries in the two groups above that are deliberately NOT evidence, with the reason. The
+# --live suite fails when either group holds a bridge that is in neither table, so a new catalog
+# entry gets a decision instead of a silent default.
+CONTROL_CATALOG_GROUPS = {"edr": "Endpoint Detection and Protection", "vuln": "Vulnerability Assessment"}
+CONTROL_BRIDGES_EXCLUDED = {
+    "edr": {
+        "attivo": "a deception platform", "awake": "network detection, no agent on the endpoint",
+        "check_point_infinity": "an architecture, not an agent",
+        "darktrace": "network detection, no agent on the endpoint", "eclypsium": "firmware integrity",
+        "forcepoint": "web security", "forticlient": "client management, with VPN and protection mixed",
+        "halcyon": "supplements an endpoint agent", "heimdal_security": "a mixed platform, not reviewed",
+        "ivanti_endpoint": "patching and device control", "pan_iot": "IoT discovery",
+        "promisec": "agentless inspection",
+        "red_canary": "a managed service over another product's agent",
+        "syxsense": "endpoint management", "threatlocker": "application allow-listing"},
+    "vuln": {
+        "bmc_truesight_automation": "server automation and patching", "burp": "web application testing",
+        "cymulate": "breach and attack simulation", "horizon3": "penetration testing",
+        "indegy": "OT monitoring", "jetpatch": "patching",
+        "kenna": "prioritises other scanners' findings", "nucleus": "prioritises other scanners' findings",
+        "randori": "external attack surface", "rapidfort": "container hardening",
+        "risksense": "prioritises other scanners' findings",
+        "vulcan_cyber": "prioritises other scanners' findings"},
+}
+CONTROL_FIELDS = {"encryption": "Is_Encrypted"}
+# A count field that is recorded only where it is 1 or more cannot say "scanned, nothing found", so
+# it cannot define the control. It can still say that some of the gap has findings from elsewhere.
+CONTROL_OTHER_FINDINGS = {"vuln": "Count_CVE"}
+# One population does not suit every control equally, and the row has to say so itself.
+CONTROL_ROW_NOTES = {"mdm": "every asset type in the population, servers included"}
+
+
+def _control_query(clauses):
+    """The query for `--where`-shaped clauses. Raises where and_query() would die(): this runs inside
+    parallel(), and a failed count has to come back as an unknown, not end the process."""
+    groups = []
+    for c in clauses:
+        parsed, problem = clause_or_problem(c)
+        if problem:
+            raise ValueError(problem)
+        groups.append([parsed])
+    return groups
+
+
+def _control_count(clauses):
+    return count_records("asset", _control_query(clauses))
+
+
+def _control_population(custom=None):
+    """The deduplicated population every figure is measured inside.
+
+    The label is matched by its exact name and nothing looser. find_label() falls back to substring and
+    fuzzy matches, which is right for a person searching and wrong here: a near miss would put every
+    figure over a different population with nothing saying so. Not found is a state, never a fallback
+    to the whole table -- that fallback is the wrong answer this verb exists to stop."""
+    if custom:
+        return {"state": "ok", "custom": True, "where": list(custom)}
+    labels = load_labels()
+    want = CONTROL_POPULATION_LABEL.lower()
+    hit = next((l for l in labels if l.get("queryable") and l.get("table") == "asset"
+                and (l.get("name") or "").strip().lower() == want), None)
+    if hit is None:
+        out = {"state": "not_found", "lookedFor": CONTROL_POPULATION_LABEL,
+               "reason": "This stack has no %r SmartLabel, so there is no deduplicated population to "
+                         "measure inside. Pass --population \"<where>\" to name one. The whole asset "
+                         "table is not a substitute: it holds one record per data source for each "
+                         "machine." % CONTROL_POPULATION_LABEL}
+        if _LABELS_PROVISIONAL or not labels:
+            out["labelsUnreadable"] = True
+            out["reason"] = ("The stack's SmartLabels could not be read, so whether it has a %r label "
+                             "is unknown. Pass --population \"<where>\" to name a population."
+                             % CONTROL_POPULATION_LABEL)
+        return out
+    clause = ("%s == Binary Yes" % hit["field"] if hit.get("type") == "Binary"
+              else "%s exists %s" % (hit["field"], hit.get("type") or "String"))
+    return {"state": "ok", "label": hit["name"], "where": [clause]}
+
+
+def _control_evidence(profiles, bridges):
+    """(evidence rows, connectors configured for the control with no usable service enabled)."""
+    evidence, unusable = [], []
+    for p in profiles:
+        if p.get("bridge") not in bridges:
+            continue
+        reviewed = bridges[p["bridge"]]
+        enabled = [s["service"] for s in p.get("services") or [] if s.get("enabled") and s.get("service")]
+        if reviewed is not None:
+            use = [s for s in enabled if s in reviewed]
+        else:
+            # Unreviewed: every enabled service except the user-table ones, which no asset carries.
+            use = [s for s in enabled if not s.endswith(("_user", "_users"))]
+        if not use:
+            unusable.append(p.get("connector"))
+        for s in use:
+            evidence.append({"connector": p.get("connector"), "profile": p.get("profile"),
+                             "sourcetype": s, "reviewed": reviewed is not None})
+    return evidence, unusable
+
+
+def _control_health(evidence, profiles, rows, readable):
+    """`sourceHealth` for a control, and a `problem` on each evidence row that has one.
+
+    Only a failure that can change the count is a problem: a failing connector, a failing connection
+    test on the evidence service, a last run that ended in error, or no run on record. A warning is
+    not. On the stack this was designed against 55 of 57 connectors read `degraded` from warnings
+    alone, and a caveat that is on every row every day tells the reader nothing.
+
+    failing   every evidence row has a problem: the figure is withheld
+    impaired  some do: the figure stands, with the caveat on its row
+    degraded  warnings only: recorded here, silent in the rendered row
+    unknown   connector health could not be read"""
+    tests = {(p.get("connector"), p.get("profile"), s.get("service")): s.get("testStatus")
+             for p in profiles for s in p.get("services") or []}
+    by_connector = {(r.get("connector"), r.get("profile")): r for r in rows or []}
+    degraded = False
+    for e in evidence:
+        row = by_connector.get((e["connector"], e["profile"]))
+        problem = None
+        if _test_health(tests.get((e["connector"], e["profile"], e["sourcetype"]))) == "fail":
+            problem = "its connection test is failing"
+        elif row is not None:
+            ingest = row.get("lastIngest") or {}
+            if row.get("health") == "failing":
+                problem = "the connector is failing"
+            elif row.get("health") == "idle":
+                problem = "it has no ingestion run on record"
+            elif any(n.get("severity") == "fail" and e["sourcetype"] in (n.get("services") or [])
+                     for n in ingest.get("notes") or []):
+                problem = "its last run ended in error"
+            elif row.get("health") == "degraded":
+                degraded = True
+        if row is not None and (row.get("lastIngest") or {}).get("utc"):
+            e["lastIngestUtc"] = row["lastIngest"]["utc"]
+        if problem:
+            e["problem"] = problem
+    bad = [e for e in evidence if e.get("problem")]
+    if evidence and len(bad) == len(evidence):
+        return "failing"
+    if bad:
+        return "impaired"
+    if not readable:
+        return "unknown"
+    return "degraded" if degraded else "ok"
+
+
+def _control_field_clauses(field):
+    """(exists, yes, no) clauses for a yes/no field, or (None, reason) when it cannot be asked."""
+    fmap = load_field_map("asset")
+    if not fmap:
+        return None, "field metadata is unreachable, so whether this stack has `%s` is unknown" % field
+    if field not in fmap:
+        return None, None      # the stack does not have the field: not_configured, decided by the caller
+    typ = fmap[field]
+    if typ in ("Float", "Integer"):
+        yes, no = "%s == %s 1" % (field, typ), "%s == %s 0" % (field, typ)
+    elif typ == "Binary":
+        yes, no = "%s == Binary Yes" % field, "%s == Binary No" % field
+    else:
+        return None, "`%s` is a %s field on this stack, which cannot be read as yes or no" % (field, typ)
+    return ("%s exists %s" % (field, typ), yes, no), None
+
+
+def control_coverage(only=None, population=None, connector=None, refresh=False):
+    """Each control's exact gap inside one deduplicated population, or the reason there is none.
+
+    Returned rather than printed, so another verb can reuse it: a row's `missingWhere` is the
+    `--where` for "records missing this control".
+
+    `only` limits it to some control keys. `connector` replaces the fixed controls with one ad hoc
+    source control, the connectors whose name or bridge contains that text ("missing this one tool").
+    `population` is a list of `--where` clauses used in place of the stack's Online Compute label.
+    """
+    pop = _control_population(population)
+    result = {"population": pop, "controls": [], "fetched": {}}
+    specs = []
+    if connector:
+        specs.append({"control": "connector", "name": "Connector: %s" % connector, "kind": "source"})
+    else:
+        specs = [{"control": key, "name": name, "kind": kind}
+                 for key, name, kind in CONTROLS if not only or key in only]
+
+    profiles, fetched_profiles, profiles_error = [], None, None
+    if any(s["kind"] == "source" for s in specs):
+        try:
+            # The credential values ride along only to summarize_connectors, which scrubs run
+            # messages of them; nothing here reads them, and the reference is dropped after the batch.
+            fetched_profiles = _fetch_connector_profiles()
+            profiles = fetched_profiles[0]
+            result["fetched"]["profiles"] = "ok"
+        except Exception as e:
+            profiles_error = _short(str(e), 160)
+            result["fetched"]["profiles"] = profiles_error
+
+    for s in specs:
+        if s["kind"] != "source":
+            continue
+        if connector:
+            term = connector.strip().lower()
+            matched = [p for p in profiles if term and (term in (p.get("connector") or "").lower()
+                                                        or term in (p.get("bridge") or "").lower())]
+            known = {}
+            for table in CONTROL_BRIDGES.values():
+                known.update(table)
+            bridges = {p.get("bridge"): known.get(p.get("bridge")) for p in matched}
+            names = sorted({p.get("connector") for p in matched if p.get("connector")})
+            if names:
+                s["name"] = "Connector: %s" % ", ".join(names)
+        else:
+            bridges = CONTROL_BRIDGES[s["control"]]
+        s["evidence"], s["unusable"] = _control_evidence(profiles, bridges)
+        s["sourcetypes"] = list(dict.fromkeys(e["sourcetype"] for e in s["evidence"]))
+
+    base = pop.get("where") or []
+    tasks = {}
+    if pop["state"] == "ok":
+        tasks["population"] = lambda: _control_count(base)
+        tasks["table"] = lambda: count_records("asset", [[{
+            "searchFieldName": "Asset_Name", "operator": "exists", "type": "String", "value": None}]])
+        for s in specs:
+            key = s["control"]
+            if s["kind"] == "source" and s.get("sourcetypes"):
+                listed = ",".join(s["sourcetypes"])
+                s["coveredWhere"] = base + ["sourcetype in List %s" % listed]
+                s["missingWhere"] = base + ["sourcetype not in List %s" % listed]
+                tasks[key + ":covered"] = lambda s=s: _control_count(s["coveredWhere"])
+                tasks[key + ":missing"] = lambda s=s: _control_count(s["missingWhere"])
+                tasks[key + ":table"] = lambda listed=listed: _control_count(["sourcetype in List %s" % listed])
+                other = CONTROL_OTHER_FINDINGS.get(key)
+                if other and other in (load_field_map("asset") or {}):
+                    s["otherField"] = other
+                    tasks[key + ":other"] = lambda s=s, other=other: _control_count(
+                        s["missingWhere"] + ["%s exists %s" % (other, field_type("asset", other))])
+            elif s["kind"] == "field":
+                s["field"] = CONTROL_FIELDS[key]
+                s["clauses"], s["fieldProblem"] = _control_field_clauses(s["field"])
+                if s["clauses"]:
+                    for part, clause in zip(("reporting", "yes", "no"), s["clauses"]):
+                        tasks["%s:%s" % (key, part)] = lambda clause=clause: _control_count(base + [clause])
+    if any(s.get("evidence") for s in specs):
+        tasks["health"] = lambda: summarize_connectors(brief=False, refresh=refresh,
+                                                       fetched_profiles=fetched_profiles)
+    names = list(tasks)
+    got = dict(zip(names, parallel([tasks[n] for n in names])))
+    fetched_profiles = None     # the credential values: nothing past this point may reach them
+
+    def num(name):
+        v = got.get(name)
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+    def why(name):
+        v = got.get(name)
+        return _short(str(v), 160) if isinstance(v, Exception) else "no count came back"
+
+    health = got.get("health")
+    rows, readable = [], False
+    if isinstance(health, dict):
+        rows = health.get("connectors") or []
+        result["fetched"]["health"] = "ok" if all(
+            v == "ok" for v in (health.get("fetched") or {}).values()) else "partial"
+        readable = (health.get("fetched") or {}).get("ingestion") == "ok"
+        if health.get("fromCache"):
+            result["healthCacheAgeSeconds"] = health.get("cacheAgeSeconds")
+    elif "health" in tasks:
+        result["fetched"]["health"] = why("health")
+
+    total = num("population")
+    if pop["state"] == "ok":
+        if total is None:
+            pop.update(state="unknown", reason="The population could not be counted (%s)." % why("population"))
+        elif total == 0:
+            pop.update(state="empty", records=0,
+                       reason="No asset matches the population, so there is nothing to measure.")
+        else:
+            pop["records"] = total
+        if num("table") is not None:
+            pop["tableRecords"] = num("table")
+
+    # A side of a yes/no field that holds nothing in the population is checked across the whole
+    # table: if it holds nothing anywhere, the field is recorded only when it has the other answer,
+    # and its absence cannot be told from that answer. (A count field recorded only where it is 1 or
+    # more is the measured case.) One extra call, and only when a side is empty.
+    second = {}
+    for s in specs:
+        if s["kind"] == "field" and s.get("clauses") and pop["state"] == "ok":
+            for part, clause in zip(("yes", "no"), s["clauses"][1:]):
+                if num("%s:%s" % (s["control"], part)) == 0 and num(s["control"] + ":reporting"):
+                    second["%s:%s" % (s["control"], part)] = lambda clause=clause: _control_count([clause])
+    side_names = list(second)
+    sides = dict(zip(side_names, parallel([second[n] for n in side_names])))
+
+    for s in specs:
+        key, row = s["control"], {"control": s["control"], "name": s["name"], "kind": s["kind"]}
+        # The note describes the default population. One the user named may hold no servers at all.
+        note = None if pop.get("custom") else CONTROL_ROW_NOTES.get(key)
+        if s["kind"] == "source":
+            if profiles_error:
+                row.update(state="unknown", reason="The connector profiles could not be read (%s), so "
+                           "which sources are evidence of this control is unknown." % profiles_error)
+                result["controls"].append(row); continue
+            evidence = s.get("evidence") or []
+            if not evidence:
+                if s.get("unusable"):
+                    reason = ("%s is configured, but no service that is evidence of this control is "
+                              "enabled on it." % ", ".join(sorted(set(filter(None, s["unusable"])))))
+                elif connector:
+                    reason = "No configured connector matches %r." % connector
+                else:
+                    reason = ("No recognised %s source feeds this stack, so this cannot be measured "
+                              "here. That is not the same as nothing being covered." % s["name"].lower())
+                row.update(state="not_configured", reason=reason)
+                result["controls"].append(row); continue
+            row["sourceHealth"] = _control_health(evidence, profiles, rows, readable)
+            row["evidence"] = evidence
+            if any(not e["reviewed"] for e in evidence):
+                row["evidenceUnreviewed"] = True
+            if pop["state"] != "ok":
+                row.update(state="unknown", reason="There is no population to measure inside.")
+                result["controls"].append(row); continue
+            problems = ["%s (%s): %s" % (e["connector"], e["sourcetype"], e["problem"])
+                        for e in evidence if e.get("problem")]
+            if row["sourceHealth"] == "failing":
+                row.update(state="unknown", reason="Every source behind this control is failing, so "
+                           "the gap cannot be told from the outage: %s." % "; ".join(problems))
+                result["controls"].append(row); continue
+            covered, missing, anywhere = num(key + ":covered"), num(key + ":missing"), num(key + ":table")
+            if covered is None or missing is None or anywhere is None:
+                bad = next(n for n in (key + ":covered", key + ":missing", key + ":table") if num(n) is None)
+                row.update(state="unknown", reason="A count failed (%s)." % why(bad))
+            elif anywhere == 0:
+                row.update(state="no_data", reason="A source is configured, but no asset record carries "
+                           "it (%s), so the connector is not delivering. The gap is unknown, not total."
+                           % ", ".join(s["sourcetypes"]))
+            elif covered + missing != total:
+                # `in` and `not in` partition a population when the stack honours both. When they do
+                # not add up, one of them was not applied as asked, and neither can be trusted.
+                row.update(state="unknown", selfCheck="failed",
+                           reason="The two halves do not add up: %d with the source and %d without, "
+                                  "in a population of %d. No figure is given." % (covered, missing, total))
+            else:
+                row.update(state="measured", covered=covered, missing=missing, of=total,
+                           percentMissing=round(100.0 * missing / total, 1), selfCheck="ok",
+                           missingWhere=s["missingWhere"])
+                if problems:
+                    row["caveat"] = ("%s. This figure is not reliable in either direction."
+                                     % "; ".join(problems))
+                if s.get("otherField"):
+                    n = num(key + ":other")
+                    if n is None:
+                        row["missingWithOtherFindingsUnavailable"] = why(key + ":other")
+                    else:
+                        row["missingWithOtherFindings"] = n
+                if note:
+                    row["note"] = note
+            result["controls"].append(row); continue
+
+        # A field control: what the field says, for the records that carry it.
+        row["field"] = s.get("field")
+        if pop["state"] != "ok":
+            row.update(state="unknown", reason="There is no population to measure inside.")
+        elif not s.get("clauses"):
+            if s.get("fieldProblem"):
+                row.update(state="unknown", reason=s["fieldProblem"][0].upper() + s["fieldProblem"][1:] + ".")
+            else:
+                row.update(state="not_configured",
+                           reason="This stack has no `%s` field, so this cannot be measured here." % s["field"])
+        else:
+            reporting, yes, no = (num("%s:%s" % (key, p)) for p in ("reporting", "yes", "no"))
+            if reporting is None or yes is None or no is None or reporting > total:
+                bad = next((p for p in ("reporting", "yes", "no") if num("%s:%s" % (key, p)) is None), None)
+                row.update(state="unknown", reason=("A count failed (%s)." % why("%s:%s" % (key, bad))) if bad else
+                           "More records report the field than are in the population. No figure is given.")
+            elif reporting == 0:
+                row.update(state="no_data", of=total, notReported=total,
+                           reason="No asset in the population reports `%s`. Unknown for all %d, not a "
+                                  "gap of %d." % (s["field"], total, total))
+            else:
+                row.update(state="measured", yes=yes, no=no, reporting=reporting,
+                           notReported=total - reporting, of=total, missingWhere=base + [s["clauses"][2]])
+                withheld = None
+                if yes + no != reporting:
+                    row["selfCheck"] = "failed"
+                    withheld = ("%d yes and %d no do not add up to the %d records reporting the field"
+                                % (yes, no, reporting))
+                else:
+                    row["selfCheck"] = "ok"
+                    for part, other in (("yes", "no"), ("no", "yes")):
+                        name = "%s:%s" % (key, part)
+                        if name in sides and withheld is None:
+                            anywhere = sides[name]
+                            if anywhere == 0 and not isinstance(anywhere, bool):
+                                row["oneSided"] = True
+                                withheld = ("this stack records the field only where the answer is %s, "
+                                            "so a record without it cannot be told from a %s" % (other, part))
+                            elif isinstance(anywhere, Exception):
+                                withheld = "whether the field is ever recorded as %s could not be checked" % part
+                    if withheld is None and reporting < CONTROL_SPARSE_FLOOR * total:
+                        row["sparse"] = True
+                        withheld = "fewer than half of the population reports the field"
+                if withheld:
+                    row["shareWithheld"] = withheld
+                else:
+                    # Both shares are of the reporting records. The question is as often "what share
+                    # IS encrypted", and a reader left to derive it picks their own denominator.
+                    row["percentNoOfReporting"] = round(100.0 * no / reporting, 1)
+                    row["percentYesOfReporting"] = round(100.0 * yes / reporting, 1)
+        result["controls"].append(row)
+    return result
+
+
+def _n(v):
+    return "{:,}".format(v)
+
+
+def controls_markdown(cov):
+    """The control-coverage block as markdown, shown as it stands.
+
+    Every rule about what may be said is here or in the row's state, so none of it depends on the
+    model: each figure sits beside its own denominator, a control that was not measured renders as
+    an em dash with its reason and never as a number, and the encryption share is of the reporting
+    records only, with the unknown remainder stated in the same row."""
+    pop = cov.get("population") or {}
+    lines = []
+    if pop.get("state") == "ok":
+        if pop.get("custom"):
+            head = "%s assets matching %s" % (_n(pop["records"]), _md_text(" AND ".join(pop.get("where") or [])))
+        else:
+            head = "%s assets labelled %s" % (_n(pop["records"]), _md_text(pop.get("label")))
+        lines.append("**Control coverage** · %s" % head)
+    else:
+        lines.append("**Control coverage** · not measured. %s" % _md_text(pop.get("reason")))
+    table = ["| Control | Missing | Of | Share | Measured from |", "|---|--:|--:|--:|---|"]
+    for r in cov.get("controls") or []:
+        name = _md_text(r.get("name"))
+        if r.get("state") != "measured":
+            table.append("| %s | — | — | — | **Not measured.** %s |" % (name, _md_text(r.get("reason"))))
+            continue
+        if r["kind"] == "source":
+            sources = []
+            for c in dict.fromkeys(e["connector"] for e in r["evidence"]):
+                assumed = any(not e["reviewed"] for e in r["evidence"] if e["connector"] == c)
+                sources.append(_md_text(c, 60) + (" (services assumed)" if assumed else ""))
+            tail = [", ".join(sources)]
+            if r.get("note"):
+                tail.append(r["note"])
+            if r.get("missingWithOtherFindings") is not None:
+                tail.append("at least %s of these have findings from another source"
+                            % _n(r["missingWithOtherFindings"]))
+            if r.get("caveat"):
+                tail.append("⚠️ " + _md_text(r["caveat"]))
+            table.append("| %s | %s | %s | %.1f%% | %s |" % (
+                name, _n(r["missing"]), _n(r["of"]), r["percentMissing"], " · ".join(tail)))
+        else:
+            tail = ["`%s`" % r["field"],
+                    "%s of %s not reported: unknown, not unencrypted" % (_n(r["notReported"]), _n(r["of"]))]
+            if r.get("shareWithheld"):
+                share = "—"
+                tail.append("no share given: %s" % _md_text(r["shareWithheld"]))
+            else:
+                share = "%.1f%%" % r["percentNoOfReporting"]
+                tail.insert(1, "%s encrypted, %.1f%% of those reporting" % (_n(r["yes"]), r["percentYesOfReporting"]))
+            table.append("| %s | %s | %s reporting | %s | %s |" % (
+                name, _n(r["no"]), _n(r["reporting"]), share, " · ".join(tail)))
+    lines.append("\n".join(table))
+    if pop.get("state") == "ok" and pop.get("tableRecords") and not pop.get("custom"):
+        lines.append("The asset table holds %s records, one per data source for each machine, so the "
+                     "records outside this population are not that many unmeasured machines."
+                     % _n(pop["tableRecords"]))
+    measured_sources = [r for r in cov.get("controls") or []
+                        if r.get("kind") == "source" and r.get("state") == "measured"]
+    if any(r.get("sourceHealth") == "unknown" for r in measured_sources):
+        lines.append("Connector health could not be read, so no figure above has been checked "
+                     "against the health of its source.")
+    for r in cov.get("controls") or []:
+        split = r.get("missingBy")
+        if isinstance(split, dict) and split.get("groups") is not None:
+            parts = ["%s %s" % (_md_text(g.get("value"), 40), _n(g.get("count") or 0))
+                     for g in split["groups"]]
+            line = "%s, missing, by `%s`: %s" % (_md_text(r.get("name")), split.get("by"), " · ".join(parts))
+            if split.get("complete") is not True:
+                line += " (not the whole gap: %s)" % (
+                    "%s unplaced" % _n(split["unaccountedRecords"]) if split.get("unaccountedRecords")
+                    else "completeness not confirmed")
+            if split.get("recordsWithoutField"):
+                line += " · %s have no value for the field" % _n(split["recordsWithoutField"])
+            lines.append(line)
+    return "\n\n".join(lines)
+
+
+def cmd_controls(a):
+    keys = [c[0] for c in CONTROLS]
+    listing = a.missing is not None
+    named = a.missing if isinstance(a.missing, str) else None
+    if named and named not in keys:
+        die("--missing %r is not a control. Expected one of %s, or a bare --missing with --connector."
+            % (named, ", ".join(keys)))
+    if named and a.control and named != a.control:
+        die("--missing %s and --control %s name two different controls." % (named, a.control))
+    if listing and a.by:
+        die("--by splits a control's gap into counts and --missing lists its rows; ask for one.")
+    chosen = named or a.control
+    if a.connector and chosen:
+        die("--connector measures one named tool; it cannot be combined with --control or a named "
+            "--missing. Use `--connector <name> --missing` for its rows.")
+    if (listing or a.by) and not (chosen or a.connector):
+        die("%s needs one control: one of %s, or --connector <name>."
+            % ("--missing" if listing else "--by", ", ".join(keys)))
+    for clause in a.population or []:
+        _, problem = clause_or_problem(clause)
+        if problem:
+            die(problem)
+    check_fields("asset", *clause_fields(a.population or []), *select_fields(a.select),
+                 *([a.by] if a.by else []))
+
+    def run():
+        cov = control_coverage([chosen] if chosen else None, a.population, a.connector, refresh=a.refresh)
+        row = cov["controls"][0] if (listing or a.by) else None
+        if row is not None and row.get("state") != "measured":
+            cov["error"] = ("%s was not measured, so there is no list of assets missing it: %s"
+                            % (row["name"], row.get("reason")))
+            return cov
+        if a.by:
+            row["missingBy"] = summarize_by("asset", a.by, row["missingWhere"], refresh=True)
+        if not listing:
+            cov["markdown"] = controls_markdown(cov)
+            return cov
+        out = list_records(argparse.Namespace(table="asset", where=row["missingWhere"], select=a.select,
+                                              limit=a.limit, all=a.all, count_only=False))
+        counted = row["missing"] if row["kind"] == "source" else row["no"]
+        # The block comes with the rows: two fresh sessions each made a second call to get the
+        # figure and its state, because the rows alone carried neither.
+        out.update(control=row["control"], name=row["name"], state=row["state"], of=row["of"],
+                   population=cov["population"], markdown=controls_markdown(cov))
+        if out["totalRecords"] != counted:
+            out["countChanged"] = {"counted": counted, "listed": out["totalRecords"]}
+        if row["kind"] == "field":
+            out["notReported"] = row["notReported"]
+            out["note"] = " ".join(x for x in (
+                "These are the assets reporting no. %d more in the population do not report `%s` at "
+                "all: unknown, and not in this list." % (row["notReported"], row["field"]),
+                out.get("note")) if x)
+        if row.get("caveat"):
+            out["caveat"] = row["caveat"]
+        return out
+
+    multi = listing and bool(a.all or max(1, a.limit) > 100)
+    out = with_currency(["asset"], run, straddle=multi)
+    if out.get("error"):
+        die(out["error"])
+    if listing:
+        emit(out, "rows", getattr(a, "format", None), getattr(a, "out", None))
+    else:
+        jout(out)
+
+
 def classify_connect_error(err_str):
     """Map a call() error string to (state, http_status). Shared by cmd_connect, cmd_check and the
     smoke tests so the classification has one source of truth.
@@ -12643,6 +13249,28 @@ def build_parser():
                                   "this stack, exact user-record counts, and the --where to scope by them")
     s.add_argument("--refresh", action="store_true", help="ignore the cached connector health and refetch")
     s.set_defaults(func=cmd_hr)
+
+    s = sub.add_parser("controls", help="which assets are missing endpoint protection, device "
+                                        "management, vulnerability scanning or disk encryption: an "
+                                        "exact count per control inside one deduplicated "
+                                        "population, each with its denominator")
+    s.add_argument("--control", choices=[c[0] for c in CONTROLS],
+                   help="measure one control instead of all four")
+    s.add_argument("--connector", help="measure one named tool instead of the fixed controls: the "
+                                       "configured connectors whose name contains this text")
+    s.add_argument("--missing", nargs="?", const=True, metavar="CONTROL",
+                   help="return the assets missing a control as rows. Name the control here, or "
+                        "pair a bare --missing with --connector")
+    s.add_argument("--population", action="append", metavar="WHERE",
+                   help="measure inside this population instead of the stack's Online Compute "
+                        "label; a \"Field op Type value\" filter, repeatable and ANDed")
+    s.add_argument("--by", help="split one control's gap by a field, with the same completeness "
+                                "flags as `summary --by`")
+    s.add_argument("--select", help=_SELECT_HELP)
+    s.add_argument("--limit", type=int, default=50, help="rows for --missing (default 50); --all overrides it")
+    s.add_argument("--all", action="store_true", help="every row for --missing, up to %d" % LIST_MAX_RECORDS)
+    s.add_argument("--refresh", action="store_true", help="ignore the cached connector health and refetch")
+    _add_output_flags(s).set_defaults(func=cmd_controls)
 
     s = sub.add_parser("check", help="what this token can reach, and rate-limit headroom "
                                      "(run after a 403, or before a big investigation)")

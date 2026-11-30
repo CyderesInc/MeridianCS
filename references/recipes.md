@@ -83,41 +83,40 @@ tier by `Risk_Level`, and never threshold or compare the raw score across tables
 
 ## Agent / tool coverage ("what's missing CrowdStrike?")
 
-**Don't reach for `Missing_Sources` — it exists in metadata on both tables but is entirely
-unpopulated** (see [field-map.md](field-map.md) response quirks). **One query, never a
-subtraction.** Meridian holds one asset node per data source (joined by `SAME_AS`,
-which `/CMDB/v2/data/cmdb` does not traverse), so `count(all) − count(has_agent)` counts covered
-machines' other representations as gaps. Anchor to a deduplicated population instead and filter inside
-it — see [field-map.md](field-map.md) response quirks for the measured overstatements.
+**Use `controls`. One command, never a subtraction.** Meridian holds one asset node per data source
+(joined by `SAME_AS`, which `/CMDB/v2/data/cmdb` does not traverse), so `count(all) − count(has_agent)`
+counts covered machines' other representations as gaps. `controls` counts inside one deduplicated
+population and puts each figure beside its own denominator; see [field-map.md](field-map.md)
+response quirks for the measured overstatements.
 
-- **Step 1, confirm the exact `sourcetype` values** — they are unintuitive and a value matching nothing
-  returns 0 records, which reads as "no EDR anywhere":
+```bash
+python scripts/meridian.py controls                                 # all four controls
+python scripts/meridian.py controls --connector crowdstrike         # one named tool
+python scripts/meridian.py controls --missing edr --select Asset_Name,OS   # the assets themselves
+python scripts/meridian.py controls --control mdm --by Lucidum_Asset_Type  # split one gap
+python scripts/meridian.py controls --control edr --population "Lucidum_Asset_Type == String Workstation"
+```
 
-  ```bash
-  python scripts/meridian.py summary --table asset --by sourcetype
-  ```
-
-  On the demo stack the EDR sources are `crowdstrike_host` and `sentinelone_agent` — **not**
-  `crowdstrike` / `sentinelone`.
-- **Step 2, count the gap inside one deduplicated population:**
-
-  ```bash
-  python scripts/meridian.py list --table asset \
-    --where "Online_Compute_SmartLabel == Binary 1" \
-    --where "sourcetype not in List crowdstrike_host,sentinelone_agent" --count-only
-  ```
-
-  Measured on the demo stack: **9,000** of 15,000 active compute assets, and the complement
-  (`sourcetype in …`) returns **6,000** — the two partition the population exactly, so the pair is a
-  free self-check. The naive subtraction over the whole asset table (34,000 − 8,800) claims **25,200**,
-  a 2.8× overstatement that looks entirely plausible.
-- Drop `--count-only` for rows, `--all` for every match. Swap the label for whatever
-  `labels --search compute` resolves on the stack in front of you — `Online_Compute_SmartLabel` is
-  demo-derived, not universal.
-- Same shape for MDM/patch/vuln-scanner coverage: replace the `sourcetype` list (`tenable_scan` on
-  the demo stack; whatever step 1 reports elsewhere) and keep the anchor clause.
-- **If the customer's console disagrees, the console is right** — it traverses `SAME_AS`. Say so,
+- **Show its `markdown` as it stands.** The four controls are endpoint protection (`edr`), device
+  management (`mdm`), vulnerability scanning (`vuln`) and disk encryption (`encryption`).
+- **A `state` other than `measured` is not a gap.** `not_configured`: no recognised source for that
+  control feeds this stack. `no_data`: a source is configured and no record carries it. `unknown`:
+  it could not be measured, and `reason` says why. None of them is zero and none is "nothing is
+  covered".
+- **The encryption share is of the assets that report the field**, and the row says how many do
+  not. When it gives no share (`shareWithheld`), quote the counts and the reason, not a percentage
+  of your own.
+- **The population is the stack's `Online Compute` label.** If the stack has none the verb says so
+  and gives no figure; pass `--population "<where>"` with a filter the user agrees describes their
+  fleet. `labels --search compute` shows what this stack offers.
+- **Don't reach for `Missing_Sources`**: it exists in metadata on both tables and is entirely
+  unpopulated (see [field-map.md](field-map.md) response quirks).
+- **If the customer's console disagrees, the console is right**: it traverses `SAME_AS`. Say so,
   correct the figure, and reconcile by grouping the surplus records by `sourcetype` combination.
+- **By hand, only for what `controls` does not cover** (a user-table signal, say). The same rules
+  hold: one query inside a deduplicated population, `sourcetype not in List <values>` for the gap,
+  the complement `in` as a check that the two add up, and the exact `sourcetype` values confirmed
+  first, because a value matching nothing returns 0 records and reads as "none anywhere".
 
 ## Identity / hygiene
 

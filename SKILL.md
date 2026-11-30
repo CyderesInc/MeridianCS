@@ -357,22 +357,16 @@ For data queries, follow this loop:
    case-sensitive) or the wrong operator for the type; try `match` instead of `==`. On
    `overcountedRecords`, this stack's field metadata is stale — run `refresh-fields` and re-run.
 7. **Never answer a coverage question by subtracting two counts, and never divide by a population that
-   mostly lacks the field.** "How many assets lack EDR / MDM / an agent" must be **one query with a
-   deduplicated denominator** — normally `Online_Compute_SmartLabel == Binary Yes` plus
-   `sourcetype not in <agent>` — never `count(all) − count(has_agent)`. Meridian holds **one node per
-   data source** joined by `SAME_AS`, which `/CMDB/v2/data/cmdb` does not traverse, so the subtraction
-   counts covered machines' other representations as gaps. On a real stack this overstated an EDR gap
-   3.5× and an MDM gap 14×, and both wrong numbers looked entirely plausible. Then check the
-   denominator itself: **"does signal Y exist?" is safe over the whole population, but "what does
-   signal Y say?" must divide by the sub-population that carries Y**, with the unknown remainder
-   stated — measured, `Is_Encrypted` is populated on 8,500 of 15,000 active compute assets, so dividing
-   by 15,000 reports 12.0% encrypted where the population that actually carries the field is 21.2%.
-   Before reporting any fleet-wide gap, check it against a population that should be fully covered
-   (e.g. every `Asset_Type == laptop` carrying the agent) — if that holds, a large percentage gap is
-   arithmetically impossible. And confirm the **exact** `sourcetype` values first
-   (`summary --table asset --by sourcetype`): they are unintuitive — `crowdstrike_host`, not
-   `crowdstrike` — and a value matching nothing returns 0 records, which in a coverage answer reads as
-   "no EDR anywhere". Full detail and the measured numbers:
+   mostly lacks the field.** "What's missing EDR / MDM / encryption / a vulnerability scanner", or
+   one named agent, goes to **`meridian.py controls`** (`--connector <name>` for one tool,
+   `--missing <control>` for the assets). Meridian holds **one node per data source** joined by
+   `SAME_AS`, so `count(all) − count(has_agent)` counts covered machines' other records as gaps.
+   **Show its `markdown` as it stands** and never recompute a share against another total: each
+   figure has its own denominator, with the unknown remainder stated. **A `state` other than
+   `measured` is unknown: give its `reason`, never a gap and never zero** (`not_configured` is "no
+   source here", not "nothing is protected"). A row's `caveat` goes with its figure; a row without
+   one needs no remark about its connector. If the customer's console disagrees, the console is
+   right. By hand, for what `controls` doesn't cover:
    [references/field-map.md](references/field-map.md) response quirks.
 8. **Read risk the way Meridian defines it**
    ([references/field-map.md](references/field-map.md) Risk model). `Risk_Level` is a band of
@@ -635,6 +629,7 @@ Pick the script from the question shape; for exact flags run `meridian.py <verb>
 | *(always, once per session, alongside the connect above)* | `meridian.py selfupdate` — see §0.5; stay silent on every state except `outdated`, and a result carrying `whatsNew` |
 | "what's new in the skill" / "what changed in this version" | read `CHANGELOG.md` in the skill folder and summarise the releases asked about. It is the only source: never reconstruct release history from memory |
 | "connector status" / "what data do we have" / "which connectors are failing" | `meridian.py connectors` |
+| "what's missing EDR / MDM / encryption / a vulnerability scanner / `<agent>`" / an asset coverage gap | `meridian.py controls` — show its `markdown`; §3 step 7 |
 | "do we have HR data" / **HR or Human Resources systems** (HRIS, HCM, payroll: Dayforce, BambooHR, ADP, Workday, UKG) / managers, employees, hires or terminations "according to HR" | `meridian.py hr` **first**, then scope queries with its `where` |
 | "top/highest/riskiest/most-vulnerable X" | `meridian.py top` |
 | "tell me about / investigate / risk of `<name>`" | `meridian.py profile` — **returns `findings` + `recommendations`; use them** |

@@ -349,6 +349,45 @@ currency-unknown unless paired with `asof`.
     identity source.
   - Each system row carries the connector's `health` and `lastIngest` from the same scrubbed summary
     `connectors` uses. Credential values from the profile read are discarded before anything else runs.
+- `controls` — **which assets are missing endpoint protection, device management, vulnerability
+  scanning or disk encryption**, as one exact count per control, each beside its own denominator.
+  - Everything is counted inside one deduplicated population: the stack's `Online Compute`
+    SmartLabel, matched by its exact name. The asset table holds one record per data source for each
+    machine, so a whole-table count is never the denominator. With no such label there is no figure
+    and no fallback; `--population "<where>"` (repeatable) names a population instead.
+  - Endpoint protection, device management and vulnerability scanning are *source* controls: an asset
+    has the control when it carries a record from a recognised connector. The connectors are a fixed,
+    hand-reviewed list by catalog `bridge_name` (`CONTROL_BRIDGES`), because the catalog's groups do
+    not identify them: there is no device-management group, and the other two hold products that
+    are not that control. For a connector read on a real stack only the services that are evidence
+    count; a connector's discovery service lists machines it has seen, not machines it protects. A
+    recognised connector nobody has read yet has its enabled services assumed, and the row says so
+    (`evidenceUnreviewed`).
+  - Each source control is two counts, `sourcetype in` and `not in`, and they must add up to the
+    population. If they do not, the row is `unknown` with both numbers and no figure.
+  - Disk encryption is a *field* control. The row gives `yes`, `no`, `notReported` and `reporting`,
+    and its two shares, `percentNoOfReporting` and `percentYesOfReporting`, are of the assets that
+    report the field. No key holds a share of the population. The shares are withheld (`shareWithheld` says why) when fewer than half
+    the population reports the field, when yes and no do not add up to the reporting count, or when
+    the stack records the field only one way, so a missing value cannot be told from the other answer.
+  - `state` is `measured`, or one of three that are never a gap and never zero: `not_configured` (no
+    recognised source feeds this stack, which is not the same as nothing being covered), `no_data`
+    (a source is configured and no record carries it) and `unknown` (profiles unreadable, a count
+    failed, the halves did not add up, or every source behind the control is failing).
+  - `sourceHealth` comes from the same scrubbed summary `connectors` uses. Only a failure that can
+    change the count becomes a `caveat` on the row: a failing connector, a failing connection test on
+    an evidence service, a last run that ended in error, or no run on record. Warnings are recorded
+    as `degraded` and say nothing in the rendered row. When every source behind a control has such a
+    failure the figure is withheld.
+  - The vulnerability-scanning row adds `missingWithOtherFindings`: how many of the gap carry
+    vulnerability counts from some other source. It is a floor, because that count field is recorded
+    only where it is 1 or more.
+  - `markdown` is the block to show, as it stands. `--control <key>` measures one; `--connector
+    <name>` measures one named tool instead ("what is missing this agent"); `--missing <control>`
+    returns the assets as rows through the same reader `list` uses, with `--select`, `--limit`,
+    `--all` and `--format csv --out`, and carries the control's `markdown` and `state` with them, so
+    one call answers "how many, and which"; `--by <field>` splits one control's gap with `summary --by`'s
+    completeness flags. Each measured row carries `missingWhere`, the `--where` clauses for its gap.
 - `check` — **token capability preflight**: which API areas the token can reach + rate-limit
   headroom. Run this if you hit a 403 or before a big investigation.
 - `refresh-fields` — re-read this stack's real fields into

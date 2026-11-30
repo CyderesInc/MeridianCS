@@ -1762,8 +1762,9 @@ class _FakeCmdb:
     It evaluates the query (inner arrays ANDed, objects in one array ORed), pages by recordsPerPage,
     and returns totalRecords on every page, one past the end included. `==` and `!=` are exact and
     type-strict, so a number sent as a string matches nothing, with no error; `match` is a
-    case-insensitive substring. `ignore_negation` answers `!=` and `not match` as though the clause
-    were absent, which is how this API fails when it does not honour an operator."""
+    case-insensitive substring; `in` and `not in` take a comma-separated list and match a record
+    holding any of it, or none. `ignore_negation` answers `!=`, `not match` and `not in` as though
+    the clause were absent, which is how this API fails when it does not honour an operator."""
 
     def __init__(self, records, ignore_negation=False):
         self.records, self.ignore_negation, self.calls, self.fail = records, ignore_negation, [], None
@@ -1773,15 +1774,17 @@ class _FakeCmdb:
         vals = v if isinstance(v, list) else ([] if v is None else [v])
         if op == "exists":
             return bool(vals)
-        if op in ("!=", "not match") and self.ignore_negation:
+        if op in ("!=", "not match", "not in") and self.ignore_negation:
             return True
         if op in ("==", "!="):
             hit = any(x == want and isinstance(x, str) == isinstance(want, str) for x in vals)
         elif op in ("match", "not match"):
             hit = any(str(want).lower() in str(x).lower() for x in vals)
+        elif op in ("in", "not in"):
+            hit = any(x in str(want).split(",") for x in vals)
         else:
             raise AssertionError("operator not modelled: %r" % op)
-        return hit if op in ("==", "match") else not hit
+        return hit if op in ("==", "match", "in") else not hit
 
     def call(self, method, endpoint, body=None, retries=1):
         body = body or {}
@@ -6675,7 +6678,8 @@ def test_data_currency(m, monkeypatch, tmp_path, capsys):
     # Every top-level verb is classified, so a new one fails here until someone decides.
     src = open(MERIDIAN_PY, encoding="utf-8").read()
     declared = set(re.findall(r'\bsub\.add_parser\("([a-z-]+)"', src))
-    stamped = {"top", "list", "summary", "profile", "compare", "hr", "connectors", "connect", "digest", "asof"}
+    stamped = {"top", "list", "summary", "profile", "compare", "hr", "controls", "connectors", "connect",
+               "digest", "asof"}
     # Not LDG reads: config, metadata, diagnostics, updates, rendering of an input file, and the raw
     # passthrough (SKILL.md treats `api` output as currency-unknown). The local-history verbs are
     # historical by definition and get their own labels in phase 2 of design/data-currency.md.

@@ -3,6 +3,20 @@ tell you what's new in the first session after it updates. Ask "what's new in th
 at any time for the full list. To get started, see [Install](README.md#install) and
 [Connect](README.md#connect) in the README.
 
+## 2.35.0 - 2026-11-30
+
+- **Coverage gaps are measured, not estimated.** Ask what's missing endpoint protection, device
+  management, vulnerability scanning or disk encryption. Each is counted among your active machines
+  and shown beside what it was measured against.
+- **"Could not measure" is said plainly.** If no source for a control is connected, or the one
+  behind it is failing, the skill says the gap is unknown and why. It does not show a zero, or a
+  number that looks like a gap.
+- **Encryption is a share of the machines that report it.** Machines with no encryption status are
+  counted as unknown, and the answer says how many there are. They are not counted as unencrypted.
+- **Ask about one tool, or for the list.** Name a tool ("what's missing CrowdStrike?") and the skill
+  measures that one connector. You can also ask for the machines themselves, on screen or as a
+  spreadsheet.
+
 ## 2.34.0 - 2026-11-25
 
 - **Breakdowns find the rare categories.** A breakdown used to sample records, so it could miss a
