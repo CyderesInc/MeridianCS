@@ -2195,8 +2195,9 @@ def _csv_cell(v):
     return "" if v is None else v
 
 
-def out_path_problem(path, suffixes):
-    """Why `path` must not be written as an output file, or None if it may.
+def out_path_problem(path, suffixes, flag="--out"):
+    """Why `path` must not be written as an output file, or None if it may. `flag` is the option
+    the path came from, so the message names the one the user typed.
 
     `report --out` and `--format csv --out` overwrite without asking, and nothing checked the target:
     `report --html --out scripts/meridian.py` replaced the script with a report, and a PDF render over
@@ -2205,17 +2206,17 @@ def out_path_problem(path, suffixes):
     An existing file with the right suffix is still overwritten -- that is the regenerate case.
     """
     if not path.lower().endswith(tuple(suffixes)):
-        return "--out %r must end in %s; refusing to overwrite a file of another kind." % (
-            path, " or ".join(suffixes))
+        return "%s %r must end in %s; refusing to overwrite a file of another kind." % (
+            flag, path, " or ".join(suffixes))
     if os.path.isdir(path):
-        return "--out %r is a directory; give a file path." % path
+        return "%s %r is a directory; give a file path." % (flag, path)
     parent = os.path.dirname(os.path.abspath(path))
     if not os.path.isdir(parent):
-        return "--out %r: the directory %r does not exist." % (path, parent)
+        return "%s %r: the directory %r does not exist." % (flag, path, parent)
     return None
 
 
-def out_in_skill_dir(path):
+def out_in_skill_dir(path, flag="--out"):
     """A warning when an output file would land inside the skill's own folder, else None.
 
     The commands in SKILL.md run from the skill folder (`python scripts/meridian.py`), so every
@@ -2234,9 +2235,9 @@ def out_in_skill_dir(path):
             return None
     except ValueError:      # different drives on Windows: certainly not inside
         return None
-    return ("warning: --out %r is inside the skill folder (%s). Self-update replaces that folder and "
+    return ("warning: %s %r is inside the skill folder (%s). Self-update replaces that folder and "
             "deletes anything saved in it, and customer data does not belong there. Write outputs to "
-            "the user's own folder instead." % (path, INSTALL_DIR))
+            "the user's own folder instead." % (flag, path, INSTALL_DIR))
 
 
 # Row values are the customer's text: an asset name, a hostname, a SmartLabel's description. Anyone
@@ -2293,19 +2294,34 @@ def flag_suspicious(payload, rowkey):
     return payload
 
 
-def emit(payload, rowkey, fmt=None, out_path=None):
+def write_csv_file(path, cols, flat):
+    """Write rows already flattened by _csv_cell as one spreadsheet file, header first.
+
+    utf-8-sig: Excel reads a BOM-less UTF-8 CSV as the local codepage and mangles anything non-ASCII
+    in an asset name. The BOM is what makes a double-click open correctly. The header goes through
+    _csv_cell like any cell. One function, so a file `worklist --split-dir` writes cannot differ in
+    encoding or in the formula guard from the one `--out` writes."""
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writerow({c: _csv_cell(c) for c in cols}); w.writerows(flat)
+
+
+def emit(payload, rowkey, fmt=None, out_path=None, columns=None):
     """Print a verb's result as JSON, or write its rows as CSV.
 
     The envelope is always printed as JSON, even in CSV mode. A spreadsheet cannot hold "37% of records
     are unaccounted for" or "this ranking may not be the true top-N", and silently dropping those would
     undo the whole point of measuring them -- so the rows go to CSV and the caveats stay visible.
+
+    `columns` names the leading columns up front, for a caller whose header must not depend on there
+    being a row: with none, the columns come from the rows, and no rows means a file with no header.
     """
     flag_suspicious(payload, rowkey)
     if (fmt or "json") != "csv":
         jout(payload)
         return
     rows = payload.get(rowkey) or []
-    cols = []
+    cols = list(columns or [])
     for r in rows:
         for k in r:
             if k not in cols:
@@ -2316,11 +2332,7 @@ def emit(payload, rowkey, fmt=None, out_path=None):
     envelope = {k: v for k, v in payload.items() if k != rowkey}
     envelope["rowsWritten"] = len(flat)
     if out_path:
-        # utf-8-sig: Excel reads a BOM-less UTF-8 CSV as the local codepage and mangles anything
-        # non-ASCII in an asset name. The BOM is what makes a double-click open correctly.
-        with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.DictWriter(f, fieldnames=cols)
-            w.writerow({c: _csv_cell(c) for c in cols}); w.writerows(flat)
+        write_csv_file(out_path, cols, flat)
         envelope["csv"] = os.path.abspath(out_path)
         jout(envelope)
     else:
@@ -7620,6 +7632,27 @@ def _vuln_summary(x, with_detail=False):
     return out
 
 
+def _asset_profile(x, vuln_detail=False):
+    """An asset's profile from its record alone: identity, risk, vulnerabilities, findings.
+
+    Its own function because the record is all it needs. `profile` resolves a name to a record and
+    calls this; `worklist` already holds every record it lists and calls this per row, so a row's
+    findings and a profile of the same asset come from one set of rules and cannot disagree."""
+    ips = jlist(x.get("IP_Address"))
+    out = {"type": "asset",
+           "identity": {"assetName": x.get("Asset_Name"), "hostName": jlist(x.get("Host_Name")),
+                        "fqdn": jlist(x.get("FQDN")), "ip": ips, "os": x.get("OS"),
+                        "cloud": jlist(x.get("sourcetype")), "encrypted": x.get("Is_Encrypted"),
+                        "owner": x.get("Owner_Name"), "ownerDepartment": x.get("Owner_Department"),
+                        "publicIps": [i for i in ips if not _is_private_ip(i)]},
+           "risk": {"score": x.get("Risk_Score"), "level": x.get("Risk_Level"), "ranking": x.get("Risk_STD"),
+                    "factors": jlist(x.get("Risk_Reasons")), "dataClass": x.get("Data_Classification")},
+           "vulnerabilities": _vuln_summary(x, with_detail=vuln_detail),
+           "associatedUsers": {"highRiskUsers": jlist(x.get("High_Risk_User"))}}
+    out["findings"], out["recommendations"] = _derive_insights(out)
+    return out
+
+
 def build_profile(name, type_, vuln_detail=False, linked_detail=False):
     """One entity's full profile, returned rather than printed so `compare` can reuse it in-process.
 
@@ -7744,20 +7777,7 @@ def build_profile(name, type_, vuln_detail=False, linked_detail=False):
             trunc = r["totalRecords"] > len(cands)
             return {"ambiguous": True, "matchCount": r["totalRecords"], "shown": len(cands), "truncated": trunc,
                     "candidates": cands, "note": "Several assets matched '%s'." % name}
-        x = r["data"][0]
-        ips = jlist(x.get("IP_Address"))
-        out = {"type": "asset",
-               "identity": {"assetName": x.get("Asset_Name"), "hostName": jlist(x.get("Host_Name")),
-                            "fqdn": jlist(x.get("FQDN")), "ip": ips, "os": x.get("OS"),
-                            "cloud": jlist(x.get("sourcetype")), "encrypted": x.get("Is_Encrypted"),
-                            "owner": x.get("Owner_Name"), "ownerDepartment": x.get("Owner_Department"),
-                            "publicIps": [i for i in ips if not _is_private_ip(i)]},
-               "risk": {"score": x.get("Risk_Score"), "level": x.get("Risk_Level"), "ranking": x.get("Risk_STD"),
-                        "factors": jlist(x.get("Risk_Reasons")), "dataClass": x.get("Data_Classification")},
-               "vulnerabilities": _vuln_summary(x, with_detail=vuln_detail),
-               "associatedUsers": {"highRiskUsers": jlist(x.get("High_Risk_User"))}}
-        out["findings"], out["recommendations"] = _derive_insights(out)
-        return out
+        return _asset_profile(r["data"][0], vuln_detail=vuln_detail)
 
 
 # A user profile's `stability` verdict is derived from the user's change log: past field changes,
@@ -8414,6 +8434,25 @@ def _cve_eg(names, n=4):
     return " (%s%s)" % (shown, ", …" if len(names) > n else "")
 
 
+_NO_ACTION = "No immediate action required; continue standard monitoring."
+
+
+def _top_tier_next_step(risk, noun):
+    """The recommended action for a record in the top risk tier that no other rule gave one.
+
+    "No immediate action required" used to print here, on the same report as "In the top risk
+    tier": two lines that cannot both be meant, and on a worklist the second one tells a team to
+    leave alone an asset it was listed for. What is known is the tier and nothing about why, so
+    the step is to find out why: from Meridian's own factors when it reports any (`Risk_Reasons`),
+    and saying so when it reports none. No factor is ever supplied here that Meridian did not give."""
+    factors = [str(f).strip() for f in (risk.get("factors") or []) if f is not None and str(f).strip()]
+    if factors:
+        return ("Find out what is driving this %s's risk score, starting with the risk factors Meridian "
+                "reports for it (%s)." % (noun, ", ".join(factors[:3])))
+    return ("Find out what is driving this %s's risk score: Meridian reports no risk factor for it, so "
+            "this record does not say." % noun)
+
+
 def _derive_insights(data):
     """Turn a profile into (findings, recommendations) — the analyst reasoning encoded as rules so
     every profile report ships with interpretation, not just data. Ordered most-severe first."""
@@ -8487,14 +8526,16 @@ def _derive_insights(data):
             findings.append("Shared with %d other high-risk user(s), widening the blast radius." % len(au))
         # Orienting statement, so it leads. Triggered on the tier *word*, never a bare `"3" in level`
         # -- see _is_top_risk_tier -- and quotes Risk_STD only when the stack actually reports it.
-        if _is_top_risk_tier(risk.get("level")):
+        top = _is_top_risk_tier(risk.get("level"))
+        if top:
             rank = _to_float(risk.get("ranking"))
             findings.insert(0, "In the top risk tier (%s%s)."
                             % (risk.get("level"), (", ranked %.1f of 100" % rank) if rank is not None else ""))
         if not findings:
             findings.append("No critical exposure signals detected in this snapshot.")
         if not recs:
-            recs.append("No immediate action required; continue standard monitoring.")
+            # Never "no action" beside the tier finding: see _top_tier_next_step.
+            recs.append(_top_tier_next_step(risk, "asset") if top else _NO_ACTION)
         return findings, recs
 
     # --- user ---
@@ -8513,7 +8554,8 @@ def _derive_insights(data):
         recs.append("Resolve the identity-resolution conflict first, in whichever IAM / identity-governance source "
                     "feeds these records: confirm whether this is one person or two merged records before acting "
                     "on point-in-time risk.")
-    if "3" in lvl or "high" in lvl:
+    top = "3" in lvl or "high" in lvl
+    if top:
         findings.append("Currently in the top risk tier (%s, rank %s of 100)." % (risk.get("level"), risk.get("ranking")))
     if leaked > 0 and mfa_off:
         findings.append("%d leaked-credential exposures combined with MFA disabled on %s — a realistic account-takeover path." % (leaked, ", ".join(mfa_off)))
@@ -8556,7 +8598,8 @@ def _derive_insights(data):
     if not findings:
         findings.append("No critical exposure signals in this snapshot; maintain routine monitoring.")
     if not recs:
-        recs.append("No immediate action required; continue standard monitoring.")
+        # The same condition that wrote the tier finding above, so the two lines cannot disagree.
+        recs.append(_top_tier_next_step(risk, "user") if top else _NO_ACTION)
     return findings, recs
 
 
@@ -9324,6 +9367,10 @@ def _print_to_pdf(browser, tmp_html, out):
         shutil.rmtree(profile, ignore_errors=True)
 
 
+_DETAIL_NOT_A_WORKLIST = ("--detail prints each record's findings and recommended actions in a worklist "
+                          "report, and this input is not a worklist. Leave it out.")
+
+
 def cmd_report(a):
     """Render a Cyderes-branded PDF (or HTML with --html) from any verb's JSON output."""
     paths = a.input if isinstance(a.input, list) else ([a.input] if a.input else [])
@@ -9334,6 +9381,8 @@ def cmd_report(a):
         # Several inputs only make sense for profiles -- one document, several subjects. Combining
         # a `top` with a `digest` has no meaning, so it is refused by name rather than rendered
         # into something that looks deliberate.
+        if getattr(a, "detail", False):
+            die(_DETAIL_NOT_A_WORKLIST, 2)
         docs = []
         for p in paths:
             d = json.loads(open(p, encoding="utf-8-sig").read())
@@ -9348,6 +9397,17 @@ def cmd_report(a):
 
     raw = sys.stdin.read() if not paths else open(paths[0], encoding="utf-8-sig").read()
     data = json.loads(raw)
+    if isinstance(data, dict) and data.get("generated") == "worklist":
+        # Its own layout, and before the row table below, which would take it (it has "rows") and
+        # has nowhere to say whether the list is whole, how many records a group covers, or that a
+        # group is "Not reported": a list five records short rendered as a finished one.
+        detail = bool(getattr(a, "detail", False))
+        return _write_report(a, "Owner worklist", *_worklist_html(data, detail), currency=_currency_line(data),
+                             extra={"worklist": _worklist_report_summary(data, detail)})
+    if getattr(a, "detail", False):
+        # Refused by name, like a mixed set of inputs: a flag that quietly did nothing would leave
+        # the caller believing the page holds more than it does.
+        die(_DETAIL_NOT_A_WORKLIST, 2)
     title = a.title or "Meridian Report"
     subtitle, rows, stats = "", [], []
     profile_mode = isinstance(data, dict) and data.get("type") in ("user", "asset") and "identity" in data and "risk" in data
@@ -9391,9 +9451,13 @@ def cmd_report(a):
                          currency=_currency_line(data))
 
 
-def _write_report(a, default_title, subtitle, statcards, body, section_label="", currency=""):
+def _write_report(a, default_title, subtitle, statcards, body, section_label="", currency="", extra=None):
     """Assemble the branded page and write it as PDF (or HTML). Shared by every report shape,
-    including the multi-subject one, so there is a single copy of the browser + cleanup logic."""
+    including the multi-subject one, so there is a single copy of the browser + cleanup logic.
+
+    `extra` is merged into what is printed beside the file, whichever way the write ends: a
+    worklist uses it to say whether the list in the file is whole."""
+    extra = dict(extra or {})
     title = a.title or default_title
     fqdn = ""
     try:
@@ -9433,7 +9497,7 @@ def _write_report(a, default_title, subtitle, statcards, body, section_label="",
     if a.html or out.lower().endswith(".html"):
         with open(out, "w", encoding="utf-8") as f:
             f.write(html)
-        jout({"written": os.path.abspath(out), "format": "html", "theme": _theme_summary()}); return
+        jout(dict({"written": os.path.abspath(out), "format": "html", "theme": _theme_summary()}, **extra)); return
 
     # Render to PDF via headless Chrome/Edge.
     browser = _find_browser()
@@ -9442,9 +9506,9 @@ def _write_report(a, default_title, subtitle, statcards, body, section_label="",
         f.write(html)
     if not browser:
         os.replace(tmp_html, out + ".html")
-        jout({"written": os.path.abspath(out + ".html"), "format": "html",
-                          "note": "No Chrome/Edge found for PDF conversion; wrote HTML instead.",
-              "theme": _theme_summary()}); return
+        jout(dict({"written": os.path.abspath(out + ".html"), "format": "html",
+                   "note": "No Chrome/Edge found for PDF conversion; wrote HTML instead.",
+                   "theme": _theme_summary()}, **extra)); return
     try:
         try:
             _print_to_pdf(browser, tmp_html, out)
@@ -9460,13 +9524,13 @@ def _write_report(a, default_title, subtitle, statcards, body, section_label="",
         except OSError:
             pass
     if ok:
-        jout({"written": os.path.abspath(out), "format": "pdf", "renderer": os.path.basename(browser),
-              "theme": _theme_summary()})
+        jout(dict({"written": os.path.abspath(out), "format": "pdf", "renderer": os.path.basename(browser),
+                   "theme": _theme_summary()}, **extra))
     else:
         with open(out + ".html", "w", encoding="utf-8") as f:
             f.write(html)
-        jout({"written": os.path.abspath(out + ".html"), "format": "html", "note": "PDF conversion failed; wrote HTML.",
-              "theme": _theme_summary()})
+        jout(dict({"written": os.path.abspath(out + ".html"), "format": "html",
+                   "note": "PDF conversion failed; wrote HTML.", "theme": _theme_summary()}, **extra))
 
 
 # ---- connector / data-coverage summary --------------------------------------------------------
@@ -11244,6 +11308,1218 @@ def cmd_controls(a):
         emit(out, "rows", getattr(a, "format", None), getattr(a, "out", None))
     else:
         jout(out)
+
+
+# --- owner worklist ----------------------------------------------------------------------------
+#
+# `top`, `list` and `summary --by` say what is exposed. This says whose it is: one named exposure,
+# grouped by who owns each record, as rows a security lead can hand to each team.
+#
+# Grouping means reading every matching record (there is no aggregation endpoint), and a read that
+# long can come back short without any error: the API returned some records on two pages and so
+# others on none, on every run of the same query, with smaller pages overlapping more and a re-run
+# returning exactly the same records. A list that is quietly one record in a hundred short is the
+# worst thing this verb could hand to a team, so three rules hold it up:
+#
+# 1. **Whole means proven.** The list is `complete` only when the distinct `_id`s read equal the
+#    exact count of the same query and the rebuild stamp is the same before and after. Nothing else
+#    makes it complete.
+# 2. **A repair only ever adds records, through reads that fit one page** -- a single page cannot
+#    overlap itself -- and rule 1 alone decides whether it worked. Counts say where the missing
+#    records are, and a count downloads no record. Reading again at another page size is not a
+#    repair: measured, the two reads together still missed records.
+# 3. **A record with no owner is in the group "Not reported".** Never dropped, never a blank cell,
+#    never a group named None; and its size is checked against its own `empty` count.
+#
+# Nothing here is cached or kept: the rows name people. No rescache, no snapshot, no state between
+# runs. The only thing written is the file the operator asked for.
+WORKLIST_EXPOSURES = {
+    "kev": {"label": "a known-exploited vulnerability (CISA KEV)", "table": "asset",
+            "where": ["Count_KEV >= Integer 1"], "columns": ["Count_KEV", "KEV"]},
+    "critical": {"label": "a critical-severity vulnerability", "table": "asset",
+                 "where": ["Count_Critical_Severity_Vuln >= Integer 1"],
+                 "columns": ["Count_Critical_Severity_Vuln", "Critical_CVE"]},
+    # The tier word, never the ordinal: the number of tiers is Meridian's to change (_is_top_risk_tier).
+    "risk": {"label": "the top risk tier", "table": "asset",
+             "where": ["Risk_Level match String high"], "columns": []},
+}
+WORKLIST_KEYS = {"department": "Owner_Department", "manager": "Owner_Manager", "owner": "Owner_Name"}
+WORKLIST_ROW_FIELDS = ["Asset_Name", "Owner_Name", "Owner_Manager", "Owner_Department",
+                       "Lucidum_Asset_Type", "OS", "Risk_Level", "Risk_Score"]
+WORKLIST_NOT_REPORTED = "Not reported"
+# Calls the score-range repair may spend, counts and single pages together: this many, plus
+# WORKLIST_REPAIR_PER_PAGE for each page of the first read, because what a read can lose grows with
+# it (one read of about twenty pages came back a tenth short). A repair that runs out leaves a short
+# list, reported as one. Past 60 calls a minute the pacer makes the run wait; it is never refused.
+WORKLIST_REPAIR_CALLS = 40
+WORKLIST_REPAIR_PER_PAGE = 3
+# Records a slice of the score range should hold. Under a page (100), so a slice that turns out to
+# hold a few records more than were read from it still fits one.
+WORKLIST_SLICE = 80
+# Groups listed in what is printed when the rows went to a file. Under --by manager the full table
+# is hundreds of people's names in a conversation that needs none of them; the file has them all.
+WORKLIST_ENVELOPE_GROUPS = 40
+# Strings a source writes when it has nothing to say. Kept as groups, exactly as reported -- that is
+# what the source said -- and counted, so the reader sees they are there.
+WORKLIST_PLACEHOLDERS = {"unknown", "n/a", "na", "none", "null", "unassigned", "tbd", "-", "--",
+                         "undefined", "not reported", "not applicable"}
+_WORKLIST_HR_NOTES = {
+    "has_data": "An HR system feeds this stack. Manager and department are still merged across every "
+                "identity source, so a value here is not necessarily HR's.",
+    "configured_no_data": "An HR connector is configured but is not delivering, so manager and "
+                          "department here come from identity sources.",
+    "configured_disabled": "An HR connector is configured with every service switched off, so manager "
+                           "and department here come from identity sources.",
+    "none_configured": "No HR system is configured on this stack, so manager and department here come "
+                       "from identity sources.",
+    "unknown": "Whether an HR system feeds this stack could not be checked, which is not the same as "
+               "none. Manager and department are merged across every identity source.",
+}
+
+
+def _worklist_label(v):
+    """The group a key's value puts a record in, or None for "not reported".
+
+    Surrounding whitespace is removed and nothing else changes: "Finance" and "finance" stay two
+    groups, because merging them is a guess about what the source meant. Empty and whitespace-only
+    count as absent, so a blank can never become a group with no name."""
+    if v is None or isinstance(v, bool):
+        return None if v is None else ("Yes" if v else "No")
+    if isinstance(v, (list, tuple)):
+        v = "; ".join(str(x) for x in v if x is not None)
+    if isinstance(v, float) and v == int(v):
+        v = int(v)
+    return str(v).strip() or None
+
+
+def _worklist_group_text(label):
+    """A group as a spreadsheet or a page prints it. An absent owner is the words "Not reported";
+    a source that literally wrote those words is marked, so the two never read as one group."""
+    if label is None:
+        return WORKLIST_NOT_REPORTED
+    if label.strip().lower() == WORKLIST_NOT_REPORTED.lower():
+        return "%s (as written by the source)" % label
+    return label
+
+
+def _worklist_number(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _worklist_slices(count, page, have, in_scope, scope, budget, stats):
+    """Find the records of `scope` that `have` lacks by cutting it into score ranges, and read them.
+
+    The scores in hand say where to cut: a short range is divided into slices of about
+    WORKLIST_SLICE records, each slice is counted (one wave, and a count downloads no record), and a
+    slice holding more than was read from it is read as one page. A slice whose count agrees is
+    never read, so the cost follows what is missing, not the size of the set. Halving one range at
+    a time found the same records in five round trips and about twice the calls.
+
+    Two ranges cannot be cut: more than 100 records tied on one score, and more than 100 with no
+    score at all. Those are read page by page as a last resort. That read can overlap like any
+    other, so it is not relied on: it adds what it finds, and whatever is still missing afterwards
+    is counted in `stats["unreachable"]`."""
+    def clause(op, value=None):
+        return {"searchFieldName": "Risk_Score", "operator": op, "type": "Float", "value": value}
+
+    def span(lo, hi):
+        # A range with no lower bound still means "records that have a score", and must say so.
+        # With both bounds open the query was the scope alone, so the one page a small scored set
+        # is read through came back as a hundred records of any kind, mostly ones with no score.
+        return scope + ([clause(">=", float(lo))] if lo is not None else [clause("exists")]) + (
+            [clause("<", float(hi))] if hi is not None else [])
+
+    def spend(n=1):
+        if budget["left"] < n:
+            stats["outOfBudget"] = True
+            return False
+        budget["left"] -= n
+        return True
+
+    def scores(lo, hi):
+        return sorted(s for s in (_worklist_number(r.get("Risk_Score")) for r in have.values() if in_scope(r))
+                      if s is not None and (lo is None or s >= lo) and (hi is None or s < hi))
+
+    def last_resort(clauses, n, in_hand):
+        """Read a range that cannot be cut, page by page, and count what it still lacks."""
+        pages = -(-n // 100)
+        if spend(pages):
+            page(clauses, pages)
+        missing = n - in_hand()
+        if missing > 0:
+            stats["unreachable"] = stats.get("unreachable", 0) + missing
+
+    def unscored_in_hand():
+        return sum(1 for r in have.values() if in_scope(r) and _worklist_number(r.get("Risk_Score")) is None)
+
+    if not spend(2):
+        return
+    scored, unscored = parallel([lambda: count(scope + [clause("exists")]),
+                                 lambda: count(scope + [clause("empty")])])
+    if isinstance(scored, Exception) or isinstance(unscored, Exception):
+        stats["failed"] = _short(str(scored if isinstance(scored, Exception) else unscored), 160)
+        return
+    if unscored > unscored_in_hand():
+        if unscored <= 100:
+            if spend():
+                page(scope + [clause("empty")])
+        else:
+            last_resort(scope + [clause("empty")], unscored, unscored_in_hand)
+    work = [(None, None, scored)]
+    while work:
+        nxt = []
+        for lo, hi, n in work:
+            local = scores(lo, hi)
+            if n <= len(local):
+                continue
+            if n <= 100:
+                if spend():
+                    page(span(lo, hi))
+                continue
+            # Cut at scores in hand, above the lowest one: every slice then holds fewer distinct
+            # scores than the range it came from, so this ends, and a tie wider than a page ends as
+            # a range with one score that cannot be cut.
+            want, cuts = -(-n // WORKLIST_SLICE), []
+            for j in range(1, want):
+                c = local[min(len(local) - 1, j * len(local) // want)] if local else None
+                if c is not None and c > local[0] and (not cuts or c > cuts[-1]):
+                    cuts.append(c)
+            if not cuts:
+                last_resort(span(lo, hi), n, lambda lo=lo, hi=hi: len(scores(lo, hi)))
+                continue
+            edges = [lo] + cuts + [hi]
+            spans = list(zip(edges[:-1], edges[1:]))
+            if not spend(len(spans)):
+                continue
+            got = parallel([(lambda s=s: count(span(*s))) for s in spans])
+            if any(isinstance(g, Exception) for g in got) or sum(got) != n:
+                # The slices must add up to the range. If they do not, the stack is not answering
+                # these comparisons the way this assumes, and nothing below it can be trusted.
+                stats["failed"] = "a score range did not divide into its slices"
+                continue
+            nxt += [(s[0], s[1], g) for s, g in zip(spans, got)]
+        work = nxt
+
+
+WORKLIST_CSV_LEAD = ["group", "group_records", "matched_records", "list_complete"]
+
+
+def _worklist_checked(exposure, by, where):
+    """(table, key, key type, clauses) for a request, or die saying why it cannot be answered.
+
+    Its own function so cmd_worklist can run it before anything is sent: the read of the rebuild
+    stamp starts beside the verb, so a refusal made inside worklist_records had already cost it."""
+    exp = WORKLIST_EXPOSURES[exposure]
+    table = exp["table"]
+    key = WORKLIST_KEYS.get(by, by)
+    clauses = list(exp["where"]) + list(where or [])
+    check_fields(table, key, *clause_fields(clauses))
+    ktype = field_type(table, key)
+    if "." in key or ktype == "List" or str(ktype).startswith("Embed"):
+        die("--by %s is a multi-valued field (%s). A record holding two values would be in two "
+            "groups, and the groups would no longer add up to the matching records. Group by a "
+            "single-valued field: department, manager, owner, or one of the stack's own SmartLabels."
+            % (key, ktype))
+    return table, key, ktype, clauses
+
+
+def _worklist_columns(exposure, key):
+    """The fields a row carries, in the order a spreadsheet prints them."""
+    return list(dict.fromkeys(WORKLIST_ROW_FIELDS + [key] + WORKLIST_EXPOSURES[exposure]["columns"]))
+
+
+def worklist_records(exposure, by="department", where=None, count_only=False):
+    """One exposure's records grouped by who owns them, returned rather than printed.
+
+    See the block comment above for the three rules. The shape, in the order things happen:
+
+    - counts first, together: what matches, how much of it carries the key (`exists`) and how much
+      does not (`empty`), and how much carries each of the other keys. No record is read for these.
+    - three answers need no read at all: nothing matches; more match than one run may read
+      (`overCeiling` -- an arbitrary slice of a worklist is handed to a team as their list, so
+      there is none); and the key is on no matching record (`keyUnusable`).
+    - one read of everything, then the proof, then a repair if it is short, then the proof again.
+    - `complete` is decided by cmd_worklist, which holds the rebuild stamp (`_worklist_seal`).
+    """
+    exp = WORKLIST_EXPOSURES[exposure]
+    table, key, ktype, clauses = _worklist_checked(exposure, by, where)
+    q = and_query(clauses)
+    calls = {"n": 0}
+    lock = threading.Lock()
+
+    def count(extra=(), any_of=None):
+        """Matching records that also satisfy every clause in `extra` and, if given, one of `any_of`."""
+        with lock:
+            calls["n"] += 1
+        return count_records(table, q + [[c] for c in extra] + ([list(any_of)] if any_of else []))
+
+    def key_clause(op, value=None):
+        return {"searchFieldName": key, "operator": op, "type": ktype, "value": value}
+
+    fmap = load_field_map(table) or {}
+    others = [f for f in WORKLIST_KEYS.values() if f != key and (not fmap or f in fmap)]
+    got = parallel([count, lambda: count([key_clause("exists")]), lambda: count([key_clause("empty")])]
+                   + [(lambda f=f: count([{"searchFieldName": f, "operator": "exists",
+                                           "type": field_type(table, f), "value": None}])) for f in others])
+    if isinstance(got[0], Exception):
+        raise got[0]
+    matched = got[0]
+    with_n, without_n = [None if isinstance(x, Exception) else x for x in got[1:3]]
+    coverage = {key: {"with": with_n, "without": without_n}}
+    for f, n in zip(others, got[3:]):
+        coverage[f] = {"with": None if isinstance(n, Exception) else n}
+    out = {"generated": "worklist", "table": table, "exposure": exposure, "exposureLabel": exp["label"],
+           "by": key, "where": clauses, "matched": matched, "keyCoverage": coverage}
+    if without_n is None:
+        # A failed count is unknown. It is never a zero, and the group is still built from the rows.
+        out["notReportedUnverified"] = True
+    size = {"records": min(matched, LIST_MAX_RECORDS), "pages": (min(matched, LIST_MAX_RECORDS) + 99) // 100}
+    if matched == 0:
+        out.update(read=0, recordsNotRead=0, duplicateRows=0, grouped=0, notReported=0, groups=[], rows=[],
+                   apiCalls=calls["n"], _proven=True)
+        return out
+    if matched > LIST_MAX_RECORDS:
+        mine = "".join(' --where "%s"' % c for c in (where or []))
+        out.update(overCeiling=True, ceiling=LIST_MAX_RECORDS, apiCalls=calls["n"], note=(
+            "%d records match, and one run reads at most %d (%d pages, most of the 60/min API budget). "
+            "There is no worklist for this: the stack cannot sort, so the first %d would be an arbitrary "
+            "slice, every group short by an unknown amount. Narrow it and run again."
+            % (matched, LIST_MAX_RECORDS, LIST_MAX_RECORDS // 100, LIST_MAX_RECORDS)),
+            # Each suggestion keeps the caller's own --where. Without it, a command run as written
+            # lists a wider population than the one that was asked about.
+            narrow=["worklist --exposure %s --by %s%s --where \"%s == %s <one value>\""
+                    % (exposure, by, mine, key, ktype),
+                    "summary --table %s --by %s %s" % (table, key, " ".join('--where "%s"' % c for c in clauses))]
+            + (["worklist --exposure %s --by %s%s --where \"Risk_Level match String high\"" % (exposure, by, mine)]
+               if exposure != "risk" else []))
+        return out
+    if with_n == 0:
+        out.update(keyUnusable=True, apiCalls=calls["n"], note=(
+            "None of the %d matching records carries %s, so they cannot be grouped by it: the list "
+            "would be one group, all of it \"%s\". keyCoverage says how many carry each of the other "
+            "keys." % (matched, key, WORKLIST_NOT_REPORTED)))
+        return out
+    if count_only:
+        out.update(readSize=size, apiCalls=calls["n"])
+        return out
+
+    columns = _worklist_columns(exposure, key)
+
+    def project(page):
+        rows = []
+        for x in page:
+            x = x if isinstance(x, dict) else {}
+            raw = x.get(key)
+            row = {"_id": x.get("_id"), "_raw": raw, "group": _worklist_label(raw)}
+            row.update({f: x.get(f) for f in columns})
+            # The same rules `profile` applies, on the raw record, so a row and a profile of one
+            # asset never disagree. It costs no call: the API cannot send less than the whole record.
+            p = _asset_profile(x)
+            row["findings"], row["recommendations"] = p["findings"], p["recommendations"]
+            rows.append(row)
+        return rows
+
+    def read():
+        return read_records(table, q, matched, project, total=matched, spr=_record_seconds(table))
+
+    tasks = [read]
+    if key in (WORKLIST_KEYS["department"], WORKLIST_KEYS["manager"]):
+        tasks.append(hr_sources)
+    got = parallel(tasks)
+    if isinstance(got[0], Exception):
+        raise got[0]
+    rows, used, _, duplicates = got[0]
+    calls["n"] += used
+    if len(tasks) > 1:
+        hr = got[1] if isinstance(got[1], dict) else {}
+        state = hr.get("state") if hr.get("state") in _WORKLIST_HR_NOTES else "unknown"
+        out["ownerSource"] = {"hrState": state, "note": _WORKLIST_HR_NOTES[state]}
+        if state == "has_data":
+            out["ownerSource"]["hrSystems"] = sorted({s.get("system") for s in hr.get("systems") or []
+                                                     if s.get("system")})
+
+    ids_ok = all(isinstance(r.get("_id"), str) and r["_id"] for r in rows)
+    have = {r["_id"]: r for r in rows} if ids_ok else {}
+    counted = {}      # raw key value -> its own exact count, for the groups a repair counted
+    if ids_ok and len(have) < matched:
+        short_by, start = matched - len(have), calls["n"]
+        repair = {"recordsShort": short_by, "methods": []}
+        budget = {"left": WORKLIST_REPAIR_CALLS + WORKLIST_REPAIR_PER_PAGE * size["pages"]}
+
+        def page(extra, pages=1):
+            """Matching records that also satisfy `extra`, a page of 100 at a time. One page is the
+            read a repair is built on, because it cannot overlap itself; more than one is the last
+            resort for a range that cannot be cut.
+
+            Whatever comes back is real matching records, so adding them is never wrong. Whether
+            it was enough is not decided here: the proof is run again afterwards."""
+            def fetch(p):
+                with lock:
+                    calls["n"] += 1
+                r = call("POST", "/CMDB/v2/data/cmdb", {"table": table, "query": q + [[c] for c in extra],
+                                                        "paging": {"page": p, "recordsPerPage": 100}})
+                return project(r.get("data") or [])
+            for got in parallel([(lambda p=p: fetch(p)) for p in range(pages)]):
+                if isinstance(got, Exception):
+                    # Counted, with the first error. A read that failed is not a read that found
+                    # nothing, and a list left short by it must not blame overlap alone.
+                    repair["pagesFailed"] = repair.get("pagesFailed", 0) + 1
+                    repair.setdefault("pageError", _short(str(got), 160))
+                    continue
+                for row in got:
+                    if isinstance(row.get("_id"), str) and row["_id"] and row["_id"] not in have:
+                        have[row["_id"]] = row
+
+        def bisect(scope, in_scope):
+            if "scoreSlices" not in repair["methods"]:
+                repair["methods"].append("scoreSlices")
+            _worklist_slices(count, page, have, in_scope, scope, budget, repair)
+
+        def present(v):
+            return isinstance(v, str) and v != ""
+
+        raws = sorted({r["_raw"] for r in have.values() if present(r["_raw"])})
+        if ktype == "String" and with_n is not None and 0 < len(raws) <= SUMMARY_MAX_GROUPS \
+                and all(present(r["_raw"]) or r["_raw"] is None for r in have.values()):
+            # Few enough groups to count each one. A count per group names the groups that are
+            # short, and every group ends up checked against its own count.
+            repair["methods"].append("groupCounts")
+            exact = parallel([(lambda v=v: count([key_clause("==", v)])) for v in raws])
+            if any(isinstance(n, Exception) for n in exact):
+                repair["groupCountsFailed"] = True
+                bisect([], lambda r: True)
+            else:
+                counted = dict(zip(raws, exact))
+                for v in raws:
+                    local = sum(1 for r in have.values() if r["_raw"] == v)
+                    if counted[v] > local:
+                        if counted[v] <= 100:
+                            page([key_clause("==", v)])
+                        else:
+                            bisect([key_clause("==", v)], lambda r, v=v: r["_raw"] == v)
+                if sum(counted.values()) < with_n:
+                    # Records carry the key in a group this read never saw at all.
+                    bisect([key_clause("exists")], lambda r: present(r["_raw"]))
+                local_none = sum(1 for r in have.values() if r["_raw"] is None)
+                if without_n is not None and without_n > local_none:
+                    if without_n <= 100:
+                        page([key_clause("empty")])
+                    else:
+                        bisect([key_clause("empty")], lambda r: r["_raw"] is None)
+                elif without_n is None and len(have) < matched:
+                    # The count of records without the key failed, so nothing says how many the
+                    # no-owner side should hold. Cutting the whole set by score needs no such
+                    # count, and the proof decides as before.
+                    bisect([], lambda r: True)
+        else:
+            bisect([], lambda r: True)
+        repair["recovered"] = len(have) - (matched - short_by)
+        repair["apiCalls"] = calls["n"] - start
+        out["repair"] = repair
+    if ids_ok:
+        rows = list(have.values())
+
+    # --- grouping and the reconciliation
+    by_label = {}
+    for r in rows:
+        by_label.setdefault(r["group"], []).append(r)
+
+    def risk_order(r):
+        s = _worklist_number(r.get("Risk_Score"))
+        return (s is None, -(s or 0.0), str(r.get("Asset_Name") or ""))     # a missing score last, never as zero
+
+    groups, ordered = [], []
+    labels = sorted((l for l in by_label if l is not None), key=lambda l: (-len(by_label[l]), l))
+    for label in labels + ([None] if None in by_label else []):
+        members = sorted(by_label[label], key=risk_order)
+        g = {"group": label, "records": len(members), "ofMatched": matched}
+        if label is None:
+            g["notReported"] = True
+            if without_n is not None:
+                g["counted"] = without_n
+            kinds = {}
+            for r in members:
+                # Through _worklist_label: a stack that types this field as a List sends a list,
+                # which cannot be a dict key and ended the run with no list at all.
+                kind = _worklist_label(r.get("Lucidum_Asset_Type"))
+                kinds[kind] = kinds.get(kind, 0) + 1
+            g["byAssetType"] = [{"assetType": k, "records": n} for k, n in
+                                sorted(kinds.items(), key=lambda kv: (-kv[1], str(kv[0])))]
+        elif counted:
+            own = {r["_raw"] for r in members}
+            if all(v in counted for v in own):
+                g["counted"] = sum(counted[v] for v in own)
+        groups.append(g)
+        ordered += members
+    grouped = sum(g["records"] for g in groups if not g.get("notReported"))
+    not_reported = len(by_label.get(None, []))
+    if grouped + not_reported != len(rows):
+        raise RuntimeError("worklist: the groups hold %d records and %d were read; refusing to print a "
+                           "list that does not add up." % (grouped + not_reported, len(rows)))
+    out.update(read=len(rows), duplicateRows=duplicates, recordsNotRead=max(0, matched - len(rows)),
+               grouped=grouped, notReported=not_reported, groupCount=len(groups), groups=groups,
+               _proven=bool(ids_ok and len(rows) == matched))
+    if not ids_ok:
+        out["noRecordIds"] = True
+    elif len(rows) > matched:
+        # More distinct records than the count of the same query. Nothing is known to be missing,
+        # and nothing is proven either: the data moved between the count and the read, or the
+        # count is not exact.
+        out["recordsOverCount"] = len(rows) - matched
+    if out["_proven"] and ((with_n is not None and with_n != grouped) or
+                           (without_n is not None and without_n != not_reported)):
+        # Every record was read, yet the key's own counts disagree with what the rows hold: the
+        # stack is not answering `exists`/`empty` for this field the way the list assumes.
+        out["coverageMismatch"] = {"grouped": grouped, "existsCount": with_n,
+                                   "notReported": not_reported, "emptyCount": without_n}
+    placeholders = [l for l in labels if l.lower() in WORKLIST_PLACEHOLDERS]
+    if placeholders:
+        out["placeholderLabels"] = placeholders
+    if key in (WORKLIST_KEYS["manager"], WORKLIST_KEYS["owner"]):
+        mails = sum(1 for l in labels if "@" in l)
+        if 0 < mails < len(labels):
+            out["mixedLabelForms"] = {
+                "emailLike": mails, "other": len(labels) - mails,
+                "note": "Some %s values are email addresses and some are not, so one person may appear "
+                        "as two groups. They are not merged: that would be a guess." % key}
+    if not_reported:
+        hint = _worklist_owner_fields(table, key, count, key_clause("empty"))
+        if hint:
+            out["candidateOwnerFields"] = hint
+    out["rowsAreRecords"] = _worklist_records_note()
+    out["rows"] = [{k: v for k, v in r.items() if k not in ("_id", "_raw")} for r in ordered]
+    out["apiCalls"] = calls["n"]
+    return out
+
+
+def _worklist_owner_fields(table, key, count, empty_clause):
+    """The stack's own ownership SmartLabels, and how many of the unowned records carry one.
+
+    Servers and cloud resources are owned by a team, not by the person an HR system knows, and a
+    customer who cares has usually said so in a SmartLabel. This names the candidates and counts
+    them in one query. **It never groups by one by itself**: choosing a label for the user is
+    attribution the platform did not make. Best-effort, so a failure here costs the hint alone.
+
+    A Binary label is left out with the List ones. A yes/no cannot name an owner, and `exists` is
+    the wrong test for one: it counted a record where the label is false as carrying an owner."""
+    try:
+        labels = [l for l in load_labels() if l.get("queryable") and l.get("table") == table
+                  and l.get("field") and l.get("field") != key and l.get("type") not in ("List", "Binary")
+                  and re.search(r"(?<![a-z])owner", "%s %s" % (l.get("name") or "", l["field"]), re.I)]
+        if not labels:
+            return None
+        fields = sorted({l["field"] for l in labels})
+        n = count([empty_clause], any_of=[{"searchFieldName": f, "operator": "exists",
+                                           "type": field_type(table, f), "value": None} for f in fields])
+        return {"fields": fields, "notReportedCarryingOne": n,
+                "note": "This stack defines these ownership SmartLabels. %d of the records with no %s "
+                        "carry at least one. To group by one, pass it to --by; nothing here was "
+                        "grouped by them." % (n, key)}
+    except Exception:
+        return None
+
+
+def _worklist_records_note():
+    note = ("Each row is one asset record. Meridian keeps one record per data source, so one machine "
+            "can be on the list more than once.")
+    try:
+        pop = _control_population()
+        if pop.get("state") == "ok":
+            note += " Add --where \"%s\" to list deduplicated machines only." % pop["where"][0]
+    except Exception:
+        pass
+    return note
+
+
+def _worklist_seal(out):
+    """Decide `complete`, once the rebuild stamp is known, and put it on every group.
+
+    Whole means proven: the distinct records read equal the exact count, AND the stamp is known and
+    unchanged across the read. A rebuild during the read, or a stamp that could not be read, leaves
+    a list that may be whole but is not shown to be, and it says which."""
+    proven = out.pop("_proven", None)
+    if proven is None:
+        return out          # no list was built: a count, or one of the three answers that need none
+    cur = out.get("dataCurrency") or {}
+    if not proven:
+        out["complete"] = False
+        if out.get("noRecordIds"):
+            out["completeReason"] = "The records carry no `_id`, so whether the list is whole cannot be proven."
+        elif out.get("recordsOverCount"):
+            out["completeUnverified"] = True
+            out["completeReason"] = (
+                "%d records were read where the stack counted %d for the same query, so the count "
+                "and the read disagree and the list is not shown to be whole. Re-run it; if it "
+                "happens again, this stack's count of that query is not exact."
+                % (out["read"], out["matched"]))
+        else:
+            # Only what happened. Overlap is named when a record did come back twice, and a repair
+            # that stopped says what stopped it: a reason that always blamed overlap sent the
+            # reader looking for the wrong thing.
+            rep = out.get("repair") or {}
+            failed = rep.get("pagesFailed")
+            out["completeReason"] = (
+                "%d of %d matching records could not be read.%s Every group may be short."
+                % (out["recordsNotRead"], out["matched"],
+                   " The stack returned others twice in their place." if out.get("duplicateRows") else "")
+                + (" The repair stopped at its call budget before it had looked everywhere."
+                   if rep.get("outOfBudget") else "")
+                + (" The repair stopped early (%s)." % rep["failed"] if rep.get("failed") else "")
+                + (" %d of the repair's reads failed (%s), so a re-run may recover them."
+                   % (failed, rep.get("pageError")) if failed else ""))
+    elif cur.get("class") != "current":
+        out["complete"] = False
+        out["completeUnverified"] = True
+        # "Re-run it" only where a re-run can help. A token that cannot read merger runs gets an
+        # unreadable stamp on every run, and would be told to re-run forever.
+        out["completeReason"] = ("Every matching record was read, but %s, so the list is not shown to "
+                                 "be whole. %s" % (
+                                     ("Meridian rebuilt its data during the read", "Re-run it.")
+                                     if cur.get("rebuildDuringQuery") else
+                                     ("the rebuild stamp could not be read and a rebuild during the read "
+                                      "cannot be ruled out",
+                                      "A re-run helps only if the stamp can be read then: `asof` shows "
+                                      "whether it can.")))
+    else:
+        out["complete"] = True
+    current = cur.get("class") == "current"
+    for g in out.get("groups") or []:
+        # A group compared with its own count is whole or short in its own right. Any other group is
+        # only as whole as the list: nothing says which group a missing record belongs to.
+        own = "counted" in g and g["counted"] == g["records"] and current and not out.get("noRecordIds")
+        g["complete"] = bool(out["complete"] or own)
+        if "counted" in g:
+            g["verified"] = True
+    return out
+
+
+def _worklist_complete_text(out):
+    """Whether the list is whole, in the words every row of the spreadsheet carries. The page
+    prints the same words on every group, so a file and a page of one list cannot disagree."""
+    if out.get("complete"):
+        return "yes"
+    if out.get("noRecordIds"):
+        return "unverified (records carry no id)"
+    if out.get("recordsOverCount"):
+        return "unverified (%s records read, %s counted)" % (out.get("read") or 0, out.get("matched") or 0)
+    if out.get("completeUnverified"):
+        return "unverified (a data rebuild during the read is not ruled out)"
+    # %s, not %d: `report` draws whatever file it is handed, and a count that is not a number there
+    # must print as what it is, not end the render.
+    return "no (%s of %s matching records not read)" % (out.get("recordsNotRead") or 0, out.get("matched") or 0)
+
+
+def _worklist_csv_rows(out):
+    """The rows as a spreadsheet holds them. The first four columns make any row stand alone: which
+    group it is in, how big that group is, out of how many, and whether the list was whole -- the
+    envelope with those facts does not travel with a file that gets forwarded. No cell is blank: an
+    absent value prints "Not reported", which `_csv_cell` would have left empty."""
+    sizes = {g["group"]: g["records"] for g in out.get("groups") or []}
+    state = _worklist_complete_text(out)
+    rows = []
+    for r in out.get("rows") or []:
+        row = {"group": _worklist_group_text(r.get("group")), "group_records": sizes.get(r.get("group")),
+               "matched_records": out.get("matched"), "list_complete": state}
+        for k, v in r.items():
+            if k != "group":
+                absent = v is None or v == [] or (isinstance(v, str) and not v.strip())
+                row[k] = WORKLIST_NOT_REPORTED if absent else v
+        rows.append(row)
+    return rows
+
+
+# --- one spreadsheet per group (`--split-dir`) ---------------------------------------------------
+# A single sheet handed to every team shows each team everyone else's exposure. `--split-dir` writes
+# one file per group and an index, from the same read as --out and --json-out. Decided 2026-11-30:
+#
+# - **A file is named `NNN-<label>.csv`.** NNN is the group's place in the list, which makes every
+#   name unique and safe whatever the label holds: no separator, no reserved name, no blank. The
+#   label is the group's name cut down to letters, digits, space, dot, dash and underscore, so a
+#   lead can see whose file it is. It is a hint and can lose characters; `index.csv` holds the
+#   group's name exactly. Under --by owner or --by manager the label is a person's name.
+# - **The folder must be empty, or not exist yet.** Nothing is ever deleted, so a folder is exactly
+#   one run: last week's file for a group that no longer exists cannot sit beside this week's.
+# - **All or nothing.** The index is written last, and a write that fails takes back the files this
+#   run wrote, so a folder with no index.csv is never a finished one.
+# - **Every file has the single spreadsheet's columns**, so each row still says its group, the
+#   group's size, the matched total and whether the list was whole. A short list is still written.
+WORKLIST_SPLIT_INDEX = "index.csv"
+WORKLIST_SPLIT_LABEL_MAX = 60
+WORKLIST_SPLIT_INDEX_COLUMNS = ["file", "group", "group_records", "matched_records", "list_complete",
+                                "group_whole", "exposure", "grouped_by", "data_currency"]
+
+
+def split_dir_problem(path):
+    """Why `path` must not be the folder --split-dir writes into, or None if it may."""
+    if config_path_problem(path):
+        return ("--split-dir %r is inside %s, which holds your saved stack tokens; refusing to write "
+                "there. Name a folder somewhere else." % (path, CFG_DIR))
+    if os.path.lexists(path) and not os.path.isdir(path):
+        return "--split-dir %r is a file; name a folder that is empty or does not exist yet." % path
+    if os.path.isdir(path):
+        try:
+            held = len(os.listdir(path))
+        except OSError as e:
+            return "--split-dir %r cannot be read (%s)." % (path, e)
+        if held:
+            return ("--split-dir %r already holds %d file%s or folder%s. It must be empty or not exist yet: "
+                    "one folder is one run, so an earlier run's file can never sit beside this one's and be "
+                    "handed over as today's. Nothing was deleted; name a new folder."
+                    % (path, held, "" if held == 1 else "s", "" if held == 1 else "s"))
+        return None
+    parent = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(parent):
+        return "--split-dir %r: the directory %r does not exist." % (path, parent)
+    return None
+
+
+def _worklist_file_label(text):
+    """A group's name as the readable part of a file name: letters, digits, space, dot, dash and
+    underscore, at most WORKLIST_SPLIT_LABEL_MAX characters. Anything else becomes a space, so
+    "R&D" reads "R D" and a path separator can never survive. It cannot start or end with a space,
+    a dot, a dash or an underscore (Windows drops a trailing dot or space, and a leading dot hides
+    the file). A name with nothing left is "group": the number in front is what makes it unique."""
+    kept = "".join(ch if ch.isalnum() or ch in "._-" else " " for ch in str(text))
+    kept = " ".join(kept.split())[:WORKLIST_SPLIT_LABEL_MAX].strip(" ._-")
+    return kept or "group"
+
+
+def _worklist_split(out, columns, folder):
+    """Write one spreadsheet per group into `folder`, then the index. Returns what the envelope says.
+
+    Only the count and the index's path are returned, never the file names: under --by owner they
+    are people's names, and the conversation needs none of them."""
+    folder = os.path.abspath(folder)
+    problem = split_dir_problem(folder)      # again, at the moment of writing
+    if problem:
+        raise RuntimeError(problem)
+    groups = out.get("groups") or []
+    rows = _worklist_csv_rows(out)
+    by_group = {}
+    for raw, row in zip(out.get("rows") or [], rows):
+        by_group.setdefault(raw.get("group"), []).append(row)
+    state = _worklist_complete_text(out)
+    currency = _currency_line(out)
+    width = max(3, len(str(len(groups))))
+    made_folder = not os.path.isdir(folder)
+    written, index = [], []
+    try:
+        if made_folder:
+            os.mkdir(folder)
+        for i, g in enumerate(groups, 1):
+            label = g.get("group")
+            name = "%0*d-%s.csv" % (width, i, _worklist_file_label(_worklist_group_text(label)))
+            mine = by_group.get(label, [])
+            path = os.path.join(folder, name)
+            written.append(path)
+            write_csv_file(path, columns, [{k: _csv_cell(r.get(k)) for k in columns} for r in mine])
+            index.append({"file": name, "group": _worklist_group_text(label), "group_records": g.get("records"),
+                          "matched_records": out.get("matched"), "list_complete": state,
+                          "group_whole": _worklist_group_state(out, g)["whole"],
+                          "exposure": out.get("exposureLabel"), "grouped_by": out.get("by"),
+                          "data_currency": currency})
+        path = os.path.join(folder, WORKLIST_SPLIT_INDEX)
+        written.append(path)
+        write_csv_file(path, WORKLIST_SPLIT_INDEX_COLUMNS,
+                       [{k: _csv_cell(r.get(k)) for k in WORKLIST_SPLIT_INDEX_COLUMNS} for r in index])
+    except BaseException:
+        # Take back what this run wrote. Part of a set of team files, with no index, is exactly
+        # what must not be left where someone will find it. Nothing from an earlier run is here to
+        # touch: the folder was empty or did not exist.
+        for path in written:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        if made_folder:
+            try:
+                os.rmdir(folder)
+            except OSError:
+                pass
+        raise
+    return {"dir": folder, "files": len(index), "index": os.path.join(folder, WORKLIST_SPLIT_INDEX),
+            "note": "One spreadsheet per group, named by its place in the list and its group, and %s "
+                    "listing each file with its group, its size and whether the list was whole. Each file "
+                    "holds one group only." % WORKLIST_SPLIT_INDEX}
+
+
+# --- the worklist as a page (`report` on the file `worklist --json-out` writes) -------------------
+# The generic row table took a worklist (it has "rows") and had nowhere to say whether the list was
+# whole, how many records a group covers, or that a group is "Not reported": a list five records
+# short rendered as a finished one. This layout exists to put those on the page. Four rules:
+#
+# 1. **A list that is not whole says so under the title and on every group**, in the words every
+#    row of the spreadsheet carries (_worklist_complete_text). Each group starts a new page so the
+#    document can be split by hand, and a page that has been split off still says what list it is
+#    part of, how big its group is out of how many, whether the list was whole, and as of when.
+# 2. **An absence is the words "Not reported"**: never a zero, a blank or the word None. A count
+#    that could not be made is "could not be counted", never 0.
+# 3. **Nothing is re-derived.** Counts, group sizes, findings and recommendations are printed as
+#    the file holds them. `findings` and `recommendations` are _asset_profile()'s, made from the raw
+#    record when the list was, so a row here and a profile of the same asset cannot disagree.
+# 4. **An input with no rows is drawn as what it is**: an answer with no list (over the ceiling, an
+#    unusable key, counts only), or the summary printed beside a file. Never as an empty list.
+# 5. **One row per record, unless --detail is asked for** (decided 2026-11-30). A record carries
+#    about a dozen findings and actions, and printed under every record they made the one live
+#    list 169 pages for 282 records, against 48 without. The spreadsheet has them for every
+#    record either way, and each group says so. `report --detail` prints them under each record.
+#
+# Every value came from the customer's environment or from a file someone handed over, so every one
+# goes through _esc(): _simple_table does not escape its cells, and neither does anything else here.
+_WORKLIST_HEADINGS = {
+    "Asset_Name": "Asset", "Owner_Name": "Owner", "Owner_Manager": "Manager", "Owner_Department": "Department",
+    "Lucidum_Asset_Type": "Type", "Risk_Level": "Risk level", "Risk_Score": "Risk score",
+    "Count_KEV": "KEVs", "KEV": "Known-exploited CVEs",
+    "Count_Critical_Severity_Vuln": "Critical vulns", "Critical_CVE": "Critical CVEs"}
+# CVE ids printed in one cell before "and N more". The count column beside it is the true total,
+# and the spreadsheet holds every id. It was 8 until a live list of critical vulnerabilities, where
+# half the records carry more than 8, printed four records to a page: 495 pages against 325 at 3.
+# A list of known-exploited ids is short and barely moved. Decided 2026-11-30.
+WORKLIST_PAGE_LIST_MAX = 3
+_WORKLIST_REPAIR_WORDS = {"groupCounts": "counting each group", "scoreSlices": "cutting the score range"}
+
+
+def _wl_n(v, unknown="could not be counted"):
+    """A count as the page prints it. One that is not there is words: never 0, never blank."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return _esc(unknown if v is None else v)
+    return "{:,}".format(v) if isinstance(v, int) else _esc("%g" % v)
+
+
+def _wl_label(v):
+    """A group's label as read from a file: None for "Not reported", otherwise text. A file that
+    holds anything else there (it is whatever JSON was handed over) is read as its text."""
+    return v if v is None or isinstance(v, str) else str(v)
+
+
+def _wl_cell(v, cap=None):
+    """One field of a record as a table cell. A list is joined, and an absent value is the words."""
+    more = 0
+    if isinstance(v, (list, tuple)):
+        items = [str(x).strip() for x in v if x is not None and str(x).strip()]
+        if cap and len(items) > cap:
+            items, more = items[:cap], len(items) - cap
+        v = "; ".join(items)
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return _esc(WORKLIST_NOT_REPORTED)
+    if isinstance(v, bool):
+        return "Yes" if v else "No"
+    if isinstance(v, float):
+        v = "%g" % v
+    return _esc(v) + (" <span class='wl-more'>and %d more</span>" % more if more else "")
+
+
+def _worklist_what(data):
+    """What the list is of, as plain text: "Asset records with a known-exploited vulnerability"."""
+    label = data.get("exposureLabel") or ("the exposure %s" % data.get("exposure") if data.get("exposure")
+                                          else "an exposure this input does not name")
+    return "%s records with %s" % (str(data.get("table") or "asset").capitalize(), label)
+
+
+def _worklist_group_state(data, g):
+    """What one group's heading says about its size and whether it is whole.
+
+    {"size": html, "whole": html, "flag": bool}. `flag` is true when the group may be missing
+    records, which is every group of a list that is not whole except one a repair compared with its
+    own exact count. A group never claims more than the file says: its `complete` and `counted` are
+    read, not worked out."""
+    n, of = g.get("records"), g.get("ofMatched", data.get("matched"))
+    size = "%s of %s matching records" % (_wl_n(n, "an unknown number"), _wl_n(of, "an unknown number"))
+    if g.get("_unlisted"):
+        return {"size": "%s rows in this file" % _wl_n(g.get("_rows")), "flag": True,
+                "whole": "not stated: this group is not in the group table of this file"}
+    if data.get("complete") is True:
+        return {"size": size, "whole": "yes", "flag": False}
+    counted = g.get("counted")
+    if g.get("complete") is True:
+        return {"size": size, "whole": "yes, by its own count", "flag": False}
+    if isinstance(counted, int) and isinstance(n, int) and not isinstance(counted, bool) and counted > n:
+        return {"size": "%s of the %s records the stack counts in this group" % (_wl_n(n), _wl_n(counted)),
+                "whole": "no: %s missing" % _wl_n(counted - n), "flag": True}
+    if data.get("completeUnverified") or data.get("noRecordIds") or "complete" not in data:
+        return {"size": size, "whole": "not verified", "flag": True}
+    return {"size": "at least " + size, "whole": "no: at least %s" % _wl_n(n, "an unknown number"), "flag": True}
+
+
+def _worklist_coverage_table(data):
+    cov = data.get("keyCoverage")
+    if not isinstance(cov, dict) or not cov:
+        return ""
+    rows = []
+    for field, c in cov.items():
+        c = c if isinstance(c, dict) else {}
+        rows.append(["<code>%s</code>" % _esc(field), _wl_n(c.get("with")),
+                     _wl_n(c.get("without")) if "without" in c else "not counted"])
+    return ("<div class='section-label'>How many matching records carry each owner field</div>"
+            + _simple_table(["Field", "With a value", "With none"], rows))
+
+
+def _worklist_groups_table(data, groups):
+    rows = [[str(i), _esc(_worklist_group_text(_wl_label(g.get("group")))),
+             _wl_n(g.get("records") if not g.get("_unlisted") else g.get("_rows"), "not stated"),
+             _wl_n(g.get("ofMatched", data.get("matched")), "not stated"),
+             _esc(_worklist_group_state(data, g)["whole"])]
+            for i, g in enumerate(groups, 1)]
+    return _simple_table(["#", "Group", "Records", "Of matching", "Whole"], rows)
+
+
+def _worklist_nolist_html(data, what, key_html):
+    """An input with no rows: an answer that built no list, or the summary printed beside a file."""
+    matched = data.get("matched")
+    if data.get("overCeiling"):
+        why = "More records match than one run may read, so no list was built."
+    elif data.get("keyUnusable"):
+        why = "No matching record carries the field to group by, so no list was built."
+    elif "readSize" in data:
+        why = "Counts only: no record was read, so there is no list."
+    else:
+        why = ("This input is the summary a run prints beside its files. It holds no rows, so there is no "
+               "list to draw. Render the file that --json-out wrote.")
+    body = ["<div class='callout'><strong>There is no list in this report.</strong> %s</div>" % _esc(why)]
+    if data.get("note"):
+        body.append("<p>%s</p>" % _esc(data["note"]))
+    body.append("<div class='section-label'>What was asked</div><ul class='insights'><li>%s, grouped by %s.</li>%s</ul>"
+                % (_esc(what), key_html,
+                   "<li>Filter: %s</li>" % " and ".join("<code>%s</code>" % _esc(c) for c in data["where"])
+                   if isinstance(data.get("where"), list) and data["where"] else ""))
+    if isinstance(data.get("readSize"), dict):
+        body.append("<p>Reading them would take %s records in %s pages.</p>"
+                    % (_wl_n(data["readSize"].get("records"), "an unknown number of"),
+                       _wl_n(data["readSize"].get("pages"), "an unknown number of")))
+    if isinstance(data.get("narrow"), list) and data["narrow"]:
+        body.append("<div class='section-label'>Ways to narrow it</div><ul class='insights'>%s</ul>"
+                    % "".join("<li><code>%s</code></li>" % _esc(c) for c in data["narrow"]))
+    body.append(_worklist_coverage_table(data))
+    groups = [g for g in data.get("groups") or [] if isinstance(g, dict)]
+    if groups:
+        omitted = data.get("groupsOmitted")
+        body.append("<div class='section-label'>Groups in the summary</div>"
+                    + ("<p>%s more groups are in the file and not in this summary.</p>" % _wl_n(omitted)
+                       if omitted else "") + _worklist_groups_table(data, groups))
+    cards = [(_wl_n(matched) if matched is not None else "&mdash;", "records match", False),
+             ("No list", "in this report", True)]
+    if data.get("overCeiling") and data.get("ceiling") is not None:
+        cards.insert(1, (_wl_n(data["ceiling"]), "most one run reads", False))
+    statcards = "".join("<div class='stat%s'><div class='n'>%s</div><div class='l'>%s</div></div>"
+                        % (" crit" if crit else "", n, _esc(l)) for n, l, crit in cards)
+    return "%s — no list" % what, statcards, "<div class='wl'>%s</div>" % "\n".join(b for b in body if b)
+
+
+def _worklist_record_table(members, columns, running="", detail=False):
+    """One group's records, one row each. With `detail`, each record is its own <tbody> of two rows,
+    the fields and then what to do about it, so the pair stays on one page and the second row takes
+    the table's alternate tint. The fields are the same cells either way.
+
+    `running` (already escaped) is a first header row. A browser repeats a table's header on every
+    page the table runs to, so the second page of a long group still names its group, its size and
+    whether the list was whole: the group's banner is only on its first."""
+    head = "<th class='rank'>#</th>" + "".join(
+        "<th%s>%s</th>" % (" class='num'" if c == "Risk_Score" or c.startswith("Count_") else "",
+                           _esc(_WORKLIST_HEADINGS.get(c, c))) for c in columns)
+    out = []
+    for i, r in enumerate(members, 1):
+        tds = ["<td class='rank'>%d</td>" % i]
+        for c in columns:
+            v = r.get(c)
+            if c == "Asset_Name":
+                tds.append("<td class='name'>%s</td>" % _wl_cell(v))
+            elif c == "Risk_Level" and isinstance(v, str) and v.strip():
+                tds.append("<td>%s</td>" % _sev_span(v))
+            elif c == "Risk_Score" or c.startswith("Count_"):
+                tds.append("<td class='num'>%s</td>" % _wl_cell(v))
+            else:
+                tds.append("<td>%s</td>" % _wl_cell(v, cap=WORKLIST_PAGE_LIST_MAX))
+        if not detail:
+            out.append("<tr class='wl-rec'>%s</tr>" % "".join(tds))
+            continue
+        why = []
+        for field, title, tag, cls in (("findings", "Findings", "ul", "insights"),
+                                       ("recommendations", "Recommended actions", "ol", "recs")):
+            items = r.get(field)
+            if not isinstance(items, list):
+                inner = "<p>Not in this input.</p>"
+            elif not items:
+                inner = "<p>None for this record.</p>"
+            else:
+                inner = "<%s class='%s'>%s</%s>" % (tag, cls, "".join("<li>%s</li>" % _esc(x) for x in items), tag)
+            why.append("<div><div class='section-label'>%s</div>%s</div>" % (title, inner))
+        out.append("<tbody><tr class='wl-rec'>%s</tr><tr class='wl-why'><td></td><td colspan='%d'>"
+                   "<div class='wl-pair'>%s</div></td></tr></tbody>" % ("".join(tds), len(columns), "".join(why)))
+    run = "<tr class='wl-run'><th colspan='%d'>%s</th></tr>" % (len(columns) + 1, running) if running else ""
+    if not detail:
+        return "<table class='wl-rows'><thead>%s<tr>%s</tr></thead><tbody>%s</tbody></table>" % (run, head, "".join(out))
+    return "<table class='wl-rows wl-detail'><thead>%s<tr>%s</tr></thead>%s</table>" % (run, head, "".join(out))
+
+
+def _worklist_html(data, detail=False):
+    """Render a `worklist` result as report sections. Returns (subtitle, statcards_html, body_html),
+    the contract _profile_html, _digest_html and _trend_html share. See the rules above. `detail`
+    prints each record's findings and recommended actions under it."""
+    key = data.get("by")
+    key_html = "<code>%s</code>" % _esc(key) if key else "a field this input does not name"
+    what = _worklist_what(data)
+    rows = data.get("rows")
+    if not isinstance(rows, list):
+        return _worklist_nolist_html(data, what, key_html)
+    rows = [r for r in rows if isinstance(r, dict)]
+    matched, read = data.get("matched"), data.get("read")
+    complete = data.get("complete") is True
+    state = _worklist_complete_text(data) if "complete" in data else "not recorded in this input"
+    currency = _currency_line(data)
+
+    # --- the groups, as the file states them, and any row the group table does not account for
+    groups = [dict(g, group=_wl_label(g.get("group"))) for g in data.get("groups") or [] if isinstance(g, dict)]
+    members = {}
+    for r in rows:
+        members.setdefault(_wl_label(r.get("group")), []).append(r)
+    listed = {g["group"] for g in groups}
+    for label in members:
+        if label not in listed:
+            groups.append({"group": label, "_unlisted": True, "_rows": len(members[label])})
+
+    # --- under the title: whether the list is whole
+    if complete and matched == 0:
+        banner = ("<p class='wl-whole'><strong>Nothing matches.</strong> By the stack's exact count there are "
+                  "no %s, so there is no list to hand to anyone.</p>" % _esc(what[0].lower() + what[1:]))
+    elif complete:
+        banner = ("<p class='wl-whole'><strong>This list is whole.</strong> All %s matching records are in "
+                  "it: the distinct records read equal the stack's exact count of the same query, and "
+                  "Meridian did not rebuild its data during the read.</p>" % _wl_n(matched))
+    else:
+        lead = ("This list is not shown to be whole." if data.get("completeUnverified") or data.get("noRecordIds")
+                or "complete" not in data else "This list is not whole.")
+        banner = ("<div class='callout unstable wl-flag'><strong>%s</strong> %s Do not hand it over as the "
+                  "complete list.</div>"
+                  % (lead, _esc(data.get("completeReason") or "This input does not record whether it is.")))
+
+    sec = [banner]
+    facts = ["%s, grouped by %s." % (_esc(what), key_html)]
+    if isinstance(data.get("where"), list) and data["where"]:
+        facts.append("Filter: %s." % " and ".join("<code>%s</code>" % _esc(c) for c in data["where"]))
+    if data.get("rowsAreRecords"):
+        facts.append(_esc(data["rowsAreRecords"]))
+    if rows and not detail:
+        facts.append("Each record is one row here. Its findings and recommended actions are in the spreadsheet "
+                     "of this list, in the <code>findings</code> and <code>recommendations</code> columns; "
+                     "<code>report --detail</code> prints them under each record.")
+    src = data.get("ownerSource")
+    if isinstance(src, dict) and src.get("note"):
+        systems = [s for s in src.get("hrSystems") or [] if s]
+        facts.append(_esc(src["note"]) + (" HR systems feeding it: %s." % _esc(", ".join(map(str, systems)))
+                                          if systems else ""))
+    sec.append("<div class='section-label'>What this list is</div><ul class='insights'>%s</ul>"
+               % "".join("<li>%s</li>" % f for f in facts))
+
+    # --- the arithmetic, as the file states it
+    adds = [["Matching records, by the stack's exact count", _wl_n(matched)],
+            ["Records in this list", _wl_n(read)],
+            ["&hellip;in a group", _wl_n(data.get("grouped"))],
+            ["&hellip;in &ldquo;%s&rdquo; (no %s)" % (_esc(WORKLIST_NOT_REPORTED), key_html),
+             _wl_n(data.get("notReported"))]]
+    if "recordsNotRead" in data:
+        adds.append(["Matching records not read", _wl_n(data["recordsNotRead"])])
+    if data.get("recordsOverCount"):
+        adds.append(["Records read beyond the count", _wl_n(data["recordsOverCount"])])
+    if data.get("duplicateRows"):
+        adds.append(["Rows the stack returned twice in the first read", _wl_n(data["duplicateRows"])])
+    sec.append("<div class='section-label'>How it adds up</div>" + _simple_table(["", "Records"], adds))
+    notes = []
+    rep = data.get("repair")
+    if isinstance(rep, dict):
+        how = " and ".join(_WORKLIST_REPAIR_WORDS.get(x, str(x)) for x in rep.get("methods") or []) or "a repair"
+        line = ("The first read came back %s short. A repair by %s recovered %s."
+                % (_wl_n(rep.get("recordsShort"), "an unknown number"), _esc(how),
+                   _wl_n(rep.get("recovered"), "an unknown number")))
+        if rep.get("unreachable"):
+            line += " %s could not be reached." % _wl_n(rep["unreachable"])
+        if rep.get("pagesFailed"):
+            line += " %s of its reads failed." % _wl_n(rep["pagesFailed"])
+        notes.append(line)
+    mis = data.get("coverageMismatch")
+    if isinstance(mis, dict):
+        notes.append("<strong>The stack's own counts disagree with the rows.</strong> It counts %s matching "
+                     "records with a %s and %s without; the rows hold %s and %s. The stack is not answering "
+                     "&ldquo;has a value&rdquo; for this field the way the list assumes."
+                     % (_wl_n(mis.get("existsCount")), key_html, _wl_n(mis.get("emptyCount")),
+                        _wl_n(mis.get("grouped")), _wl_n(mis.get("notReported"))))
+    if data.get("notReportedUnverified"):
+        notes.append("The stack's count of matching records with no %s could not be read, so the size of "
+                     "&ldquo;%s&rdquo; comes from the rows alone and was not checked." % (key_html, _esc(WORKLIST_NOT_REPORTED)))
+    if isinstance(data.get("placeholderLabels"), list) and data["placeholderLabels"]:
+        notes.append("These groups are placeholder text a source wrote, kept exactly as reported and not "
+                     "merged with &ldquo;%s&rdquo;: %s." % (_esc(WORKLIST_NOT_REPORTED), ", ".join(
+                         "<code>%s</code>" % _esc(p) for p in data["placeholderLabels"])))
+    mixed = data.get("mixedLabelForms")
+    if isinstance(mixed, dict):
+        notes.append("%s (%s shaped like an email address, %s not.)"
+                     % (_esc(mixed.get("note") or "The group values come in two forms, so one person may "
+                             "appear as two groups."), _wl_n(mixed.get("emailLike")), _wl_n(mixed.get("other"))))
+    cand = data.get("candidateOwnerFields")
+    cand_html = ""
+    if isinstance(cand, dict) and cand.get("fields"):
+        cand_html = "%s Fields: %s." % (_esc(cand.get("note") or "This stack defines its own ownership SmartLabels."),
+                                        ", ".join("<code>%s</code>" % _esc(f) for f in cand["fields"]))
+        notes.append(cand_html)
+    sus, more = data.get("suspiciousValues"), data.get("suspiciousValuesTruncated")
+    if isinstance(sus, list) and sus:
+        notes.append("%s values in the rows are shaped like a command, markup or an instruction. They are "
+                     "the customer's data and are printed here as text."
+                     % _wl_n(len(sus) + (more if isinstance(more, int) and not isinstance(more, bool) else 0)))
+    if notes:
+        sec.append("<ul class='insights'>%s</ul>" % "".join("<li>%s</li>" % x for x in notes))
+    sec.append(_worklist_coverage_table(data))
+    if groups:
+        sec.append("<div class='section-label'>Groups, largest first</div>" + _worklist_groups_table(data, groups))
+
+    # --- one section per group, each on its own page and able to stand alone
+    columns = []
+    for r in rows:
+        for c in r:
+            if c not in columns and c not in ("group", "findings", "recommendations", key):
+                columns.append(c)
+    ctx = ("%s, grouped by %s. List complete: %s. %s.%s"
+           % (_esc(what), key_html, _esc(state), _esc(currency),
+              "" if detail else " Each record's findings and recommended actions are in the spreadsheet of this list."))
+    for i, g in enumerate(groups, 1):
+        label = g.get("group")
+        mine = members.get(label, [])
+        st = _worklist_group_state(data, g)
+        part = ["<div class='subject'><span class='k'>Group %d of %d</span><span class='v'>%s</span>"
+                "<span class='sub'>%s</span></div><p class='wl-ctx'>%s</p>"
+                % (i, len(groups), _esc(_worklist_group_text(label)), st["size"], ctx)]
+        n = g.get("records")
+        if not g.get("_unlisted") and isinstance(n, int) and n != len(mine):
+            st = dict(st, flag=True)
+            part.append("<p><strong>This file lists %s rows for this group, where its group table says %s.</strong></p>"
+                        % (_wl_n(len(mine)), _wl_n(n)))
+        if not complete:
+            if st["flag"]:
+                part.append("<div class='callout unstable wl-flag'><strong>This group may be missing records.</strong> "
+                            "The list it comes from is not %swhole. %s</div>"
+                            % ("shown to be " if st["whole"] == "not verified" else "",
+                               _esc(data.get("completeReason") or "")))
+            else:
+                part.append("<p>The list this group comes from is not whole, but this group was compared with "
+                            "the stack's own count of it (%s) and is whole.</p>" % _wl_n(g.get("counted")))
+        if label is None and not g.get("_unlisted"):
+            part.append("<p>These records have no %s: no source reported one, or it was blank. They are listed "
+                        "so that none is dropped. Nothing in this report assigns them an owner.%s</p>"
+                        % (key_html, (" The stack's own count of matching records with none is %s."
+                                      % _wl_n(g["counted"])) if "counted" in g else ""))
+            kinds = g.get("byAssetType")
+            if isinstance(kinds, dict):
+                kinds = [{"assetType": k, "records": v} for k, v in kinds.items()]
+            if isinstance(kinds, list) and kinds:
+                part.append("<div class='section-label'>What they are</div>" + _simple_table(
+                    ["Asset type", "Records"],
+                    [[_wl_cell(k.get("assetType")), _wl_n(k.get("records"))] for k in kinds if isinstance(k, dict)]))
+            if cand_html:
+                part.append("<p>%s</p>" % cand_html)
+        running = "%s &middot; %s &middot; list complete: %s" % (_esc(_worklist_group_text(label)), st["size"], _esc(state))
+        part.append(_worklist_record_table(mine, columns, running, detail) if mine
+                    else "<p>No rows for this group in this file.</p>")
+        sec.append("<section class='wl-group'>%s</section>" % "".join(part))
+
+    short = data.get("recordsNotRead")
+    verdict = ("Whole" if complete else "Short by %s" % _wl_n(short) if short and not data.get("completeUnverified")
+               else "Not verified")
+    cards = [(_wl_n(matched), "records match", False),
+             (_wl_n(read), "records in this list", not complete),
+             (_wl_n(data.get("notReported")), "not reported", False),
+             (verdict, "is the list whole", not complete)]
+    statcards = "".join("<div class='stat%s'><div class='n'>%s</div><div class='l'>%s</div></div>"
+                        % (" crit" if crit else "", n, _esc(l)) for n, l, crit in cards)
+    tail = ("whole list of %s" % _wl_n(matched) if complete else
+            "NOT WHOLE: %s of %s matching records" % (_wl_n(read), _wl_n(matched)) if verdict.startswith("Short")
+            else "not verified whole")
+    subtitle = "%s, by %s — %s" % (what, key or "an unnamed field", tail)
+    return subtitle, statcards, "<div class='wl'>%s</div>" % "\n".join(s for s in sec if s)
+
+
+def _worklist_report_summary(data, detail=False):
+    """What `report` prints beside a rendered worklist, so the answer that names the file can say
+    whether the list in it is whole, and which form it was drawn in, without opening it."""
+    out = {"listInReport": isinstance(data.get("rows"), list)}
+    if out["listInReport"]:
+        out["detail"] = bool(detail)
+    for k in ("matched", "read", "complete", "completeUnverified", "recordsNotRead", "recordsOverCount",
+              "notReported", "groupCount"):
+        if k in data:
+            out[k] = data[k]
+    return out
+
+
+def cmd_worklist(a):
+    table = WORKLIST_EXPOSURES[a.exposure]["table"]
+    for clause in a.where or []:
+        _, problem = clause_or_problem(clause)
+        if problem:
+            die(problem)
+    # Before with_currency, which starts reading the rebuild stamp beside the verb: a request that
+    # is going to be refused should not have spent that.
+    _, key, _, _ = _worklist_checked(a.exposure, a.by, a.where)
+    out = with_currency([_table_kind(table)],
+                        lambda: worklist_records(a.exposure, a.by, a.where, count_only=a.count_only),
+                        straddle=not a.count_only)
+    _worklist_seal(out)
+    fmt, csv_out, json_out = getattr(a, "format", None), getattr(a, "out", None), getattr(a, "json_out", None)
+    split_dir = getattr(a, "split_dir", None)
+    if csv_out:
+        # --out names a spreadsheet, so it is one. Left to --format, `--out wl.csv` alone printed
+        # every row, wrote no file, and left an earlier run's list at that path.
+        fmt = "csv"
+    if "rows" not in out:
+        # Counts only, or an answer that needs no read: no list, so no file. A file named for it
+        # may hold an earlier run's list, and that has to be said, or it is opened as this answer.
+        named = [os.path.abspath(p) for p in (csv_out, json_out) if p]
+        if named or split_dir:
+            # The folder is named with the files. It is never stale: it was empty or did not exist,
+            # or the request was refused before anything was sent.
+            out["filesNotWritten"] = named + ([os.path.abspath(split_dir)] if split_dir else [])
+            stale = [p for p in named if os.path.exists(p)]
+            if stale:
+                out["staleFiles"] = stale
+            out["filesNotWrittenNote"] = (
+                "No list was built, so nothing was written to the %s named."
+                % " or the ".join(x for x in ("file" if len(named) == 1 else "files" if named else "",
+                                              "folder" if split_dir else "") if x)
+                + (" %s already exist%s from an earlier run and %s not this answer: do not hand "
+                   "%s over as this list." % (", ".join(stale), "s" if len(stale) == 1 else "",
+                                              "is" if len(stale) == 1 else "are",
+                                              "it" if len(stale) == 1 else "them") if stale else ""))
+        jout(out)
+        return
+    flag_suspicious(out, "rows")
+    printed = dict(out)
+    columns = WORKLIST_CSV_LEAD + _worklist_columns(a.exposure, key) + ["findings", "recommendations"]
+    if split_dir:
+        # First: it is the one output that can refuse at this point (the folder is checked again),
+        # and a run that ends there should not have written the other files.
+        printed["split"] = _worklist_split(out, columns, split_dir)
+    if json_out:
+        with open(json_out, "w", encoding="utf-8") as f:
+            json.dump(out, f, indent=1)
+        printed["jsonOut"] = os.path.abspath(json_out)
+    if json_out or csv_out or split_dir:
+        printed["groups"] = out["groups"][:WORKLIST_ENVELOPE_GROUPS]
+        if len(out["groups"]) > WORKLIST_ENVELOPE_GROUPS:
+            printed["groupsOmitted"] = len(out["groups"]) - WORKLIST_ENVELOPE_GROUPS
+            printed["groupsNote"] = ("The %d largest groups are shown, and \"%s\" if there is one; every "
+                                     "group is in the file." % (WORKLIST_ENVELOPE_GROUPS, WORKLIST_NOT_REPORTED))
+            tail = [g for g in out["groups"][WORKLIST_ENVELOPE_GROUPS:] if g.get("notReported")]
+            printed["groups"] = printed["groups"] + tail
+    if (fmt or "json") == "csv":
+        printed["rows"] = _worklist_csv_rows(out)
+        # The header is named here, not taken from the rows: with nothing matching there are none,
+        # and the file would be empty. It is still written, over whatever an earlier run left at
+        # that path, and a header with no rows says what it is.
+        emit(printed, "rows", fmt, csv_out, columns=columns)
+    elif json_out or split_dir:
+        printed.pop("rows")
+        printed["rowsWritten"] = len(out["rows"])
+        jout(printed)
+    else:
+        emit(out, "rows", fmt, None)
 
 
 def classify_connect_error(err_str):
@@ -13272,6 +14548,28 @@ def build_parser():
     s.add_argument("--refresh", action="store_true", help="ignore the cached connector health and refetch")
     _add_output_flags(s).set_defaults(func=cmd_controls)
 
+    s = sub.add_parser("worklist", help="one exposure's assets grouped by who owns them, as rows to "
+                                        "hand to each team; says how many matched, how many have no "
+                                        "owner, and whether the list is whole")
+    s.add_argument("--exposure", required=True, choices=sorted(WORKLIST_EXPOSURES),
+                   help="kev (a known-exploited vulnerability), critical (a critical-severity "
+                        "vulnerability) or risk (the top risk tier)")
+    s.add_argument("--by", default="department",
+                   help="department (default), manager, owner, or any single-valued field such as "
+                        "one of the stack's own ownership SmartLabels")
+    s.add_argument("--where", action="append", help="narrows the exposure. " + _WHERE_HELP)
+    s.add_argument("--count-only", action="store_true",
+                   help="the counts and the size of the read, without reading a record")
+    s.add_argument("--json-out", dest="json_out", metavar="FILE",
+                   help="also write the whole result here (must end .json): every group and every "
+                        "row, which `report --input` draws as one section per group. With this or "
+                        "--out, the rows are left out of what is printed")
+    s.add_argument("--split-dir", dest="split_dir", metavar="FOLDER",
+                   help="also write one spreadsheet per group into this folder, named by the group, "
+                        "plus index.csv, so each team can be sent its own rows and nobody else's. The "
+                        "folder must be empty or not exist yet")
+    _add_output_flags(s).set_defaults(func=cmd_worklist)
+
     s = sub.add_parser("check", help="what this token can reach, and rate-limit headroom "
                                      "(run after a 403, or before a big investigation)")
     s.set_defaults(func=cmd_check)
@@ -13328,6 +14626,10 @@ def build_parser():
     s.add_argument("--date", help="date shown on the cover (defaults to today)")
     s.add_argument("--html", action="store_true",
                    help="write branded HTML instead of PDF (also the fallback when no Chromium is found)")
+    s.add_argument("--detail", action="store_true",
+                   help="for a worklist file: print each record's findings and recommended actions "
+                        "under it, at about three times the pages. Without it a record is one row, "
+                        "and the spreadsheet has them")
     s.set_defaults(func=cmd_report)
     return p
 
@@ -13345,6 +14647,25 @@ def main():
         if problem:
             die(problem, 2)
         warning = out_in_skill_dir(out)
+        if warning:
+            print(warning, file=sys.stderr)
+    json_out = getattr(args, "json_out", None)
+    if json_out:
+        problem = out_path_problem(json_out, (".json",), flag="--json-out")
+        if not problem and config_path_problem(json_out):
+            problem = ("--json-out %r is inside %s, which holds your saved stack tokens; refusing to "
+                       "write there. Save the file somewhere else." % (json_out, CFG_DIR))
+        if problem:
+            die(problem, 2)
+        warning = out_in_skill_dir(json_out, flag="--json-out")
+        if warning:
+            print(warning, file=sys.stderr)
+    split_dir = getattr(args, "split_dir", None)
+    if split_dir:
+        problem = split_dir_problem(split_dir)
+        if problem:
+            die(problem, 2)
+        warning = out_in_skill_dir(split_dir, flag="--split-dir")
         if warning:
             print(warning, file=sys.stderr)
     try:

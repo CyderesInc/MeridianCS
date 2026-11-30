@@ -3,6 +3,21 @@ tell you what's new in the first session after it updates. Ask "what's new in th
 at any time for the full list. To get started, see [Install](README.md#install) and
 [Connect](README.md#connect) in the README.
 
+## 2.36.0 - 2026-11-30
+
+- **Find out whose it is.** Ask which teams own the assets with a known-exploited vulnerability, a
+  critical vulnerability or a top risk score. The skill lists them by department, manager or
+  owner, as a spreadsheet, a file per team or a PDF.
+- **The list says whether it is whole.** The skill counts what matches and checks that it read
+  every one. Every group and every row says so. If some could not be read, it tells you how many
+  and does not present it as the full list.
+- **Assets with no owner on record are shown, not dropped.** They are grouped as "Not reported",
+  with how many there are and what kinds of machine they are. The skill does not guess an owner
+  for them.
+- **A top-risk asset always comes with a next step.** A profile of a top-tier asset or user could
+  say "no immediate action required". It now says to find out what is driving the score, starting
+  from the risk factors Meridian reports.
+
 ## 2.35.0 - 2026-11-30
 
 - **Coverage gaps are measured, not estimated.** Ask what's missing endpoint protection, device

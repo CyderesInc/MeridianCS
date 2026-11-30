@@ -388,6 +388,22 @@ currency-unknown unless paired with `asof`.
     `--all` and `--format csv --out`, and carries the control's `markdown` and `state` with them, so
     one call answers "how many, and which"; `--by <field>` splits one control's gap with `summary --by`'s
     completeness flags. Each measured row carries `missingWhere`, the `--where` clauses for its gap.
+- `worklist` — **one exposure's asset records grouped by who owns them**, as rows to hand to each
+  team. The rules for running it and for what to say are in [worklist.md](worklist.md). This is
+  why it behaves as it does:
+  - A list is `complete` only when the distinct record ids read equal the exact count of the same
+    query, and Meridian did not rebuild its data during the read. A multi-page read can return one
+    record on two pages and another on none, so "as many rows as matched" proves nothing.
+  - A short read is repaired through reads that fit one page, which cannot overlap. Each group is
+    counted and the short ones are read again, or the score range is cut into slices. A repair
+    only adds records, and the count decides whether it worked. What it cannot reach stays out,
+    and the list says so.
+  - A record with no value for the key is in the group "Not reported", sized against its own
+    count. It is never dropped, and never given an owner from another field.
+  - Over 5,000 matching records there is no list. The stack cannot sort, so a first slice would
+    leave every group short by an unknown amount.
+  - Nothing is cached or kept. The rows name people, so the only things written are the files
+    that were asked for.
 - `check` — **token capability preflight**: which API areas the token can reach + rate-limit
   headroom. Run this if you hit a 403 or before a big investigation.
 - `refresh-fields` — re-read this stack's real fields into

@@ -1763,17 +1763,29 @@ class _FakeCmdb:
     and returns totalRecords on every page, one past the end included. `==` and `!=` are exact and
     type-strict, so a number sent as a string matches nothing, with no error; `match` is a
     case-insensitive substring; `in` and `not in` take a comma-separated list and match a record
-    holding any of it, or none. `ignore_negation` answers `!=`, `not match` and `not in` as though
-    the clause were absent, which is how this API fails when it does not honour an operator."""
+    holding any of it, or none. `empty` is the complement of `exists`. `>=`, `>`, `<=` and `<`
+    compare numbers and are type-strict the same way: a number sent as a string matches nothing.
+    `ignore_negation` answers `!=`, `not match` and `not in` as though the clause were absent, which
+    is how this API fails when it does not honour an operator.
 
-    def __init__(self, records, ignore_negation=False):
+    `overlap` makes a multi-page read overlap the way the real one can: every page after the first
+    starts that many records early, so the same records come back twice and the last ones are on no
+    page. `totalRecords` stays exact, and a result that fits one page is always whole."""
+
+    def __init__(self, records, ignore_negation=False, overlap=0):
         self.records, self.ignore_negation, self.calls, self.fail = records, ignore_negation, [], None
+        self.overlap = overlap
 
     def _clause(self, rec, c):
         v, op, want = rec.get(c["searchFieldName"]), c["operator"], c.get("value")
         vals = v if isinstance(v, list) else ([] if v is None else [v])
-        if op == "exists":
-            return bool(vals)
+        if op in ("exists", "empty"):
+            return bool(vals) == (op == "exists")
+        if op in (">=", ">", "<=", "<"):
+            def num(x):
+                return isinstance(x, (int, float)) and not isinstance(x, bool)
+            return num(want) and any(num(x) and {">=": x >= want, ">": x > want, "<=": x <= want,
+                                                 "<": x < want}[op] for x in vals)
         if op in ("!=", "not match", "not in") and self.ignore_negation:
             return True
         if op in ("==", "!="):
@@ -1794,7 +1806,8 @@ class _FakeCmdb:
         hits = [r for r in self.records
                 if all(any(self._clause(r, c) for c in group) for group in body.get("query") or [])]
         page, size = body["paging"]["page"], body["paging"]["recordsPerPage"]
-        return {"totalRecords": len(hits), "data": hits[page * size:(page + 1) * size]}
+        start = page * size if page * size >= len(hits) else max(0, page * (size - self.overlap))
+        return {"totalRecords": len(hits), "data": hits[start:start + size]}
 
     def pages(self, size):
         return [b for b in self.calls if b["paging"]["recordsPerPage"] == size]
@@ -5642,6 +5655,38 @@ def test_vuln_detail(m):
     check("a low-risk clean host still gets an explicit all-clear",
           any("No critical exposure signals" in x for x in f), True)
 
+    # A top-tier record no other rule spoke for. It used to read "In the top risk tier" beside "No
+    # immediate action required", two lines of one report that cannot both be meant. The next step
+    # is to find out what drives the score, from Meridian's own factors when it reports any.
+    no_action = "No immediate action required; continue standard monitoring."
+    f, r = insights({}, risk={"level": "3-high"})
+    check("top tier with nothing else: the tier is the one finding", f, ["In the top risk tier (3-high)."])
+    check("...and the report does not say no action", no_action in r, False)
+    check("...it says to find out what drives the score, and that Meridian names no factor",
+          (len(r), "driving this asset's risk score" in r[0], "reports no risk factor" in r[0]), (1, True, True))
+    f, r = insights({}, risk={"level": "3-high", "factors": ["Vulnerabilities", "Internet Exposure", "", None]})
+    check("when Meridian reports factors, the step starts from them",
+          (len(r), "Vulnerabilities, Internet Exposure" in r[0], "no risk factor" in r[0]), (1, True, False))
+    f, r = insights({}, risk={"level": "3-high", "dataClass": "Confidential"})
+    check("a finding that carries no action does not bring 'no action' back on a top-tier asset",
+          (len(f), no_action in r, "driving this asset's risk score" in r[0]), (2, False, True))
+    f, r = insights({"kevCount": 3}, risk={"level": "3-high"})
+    check("a top-tier asset with a real action keeps that action, and gains no second one",
+          (len(r), "Patch the 3 known-exploited" in r[0]), (1, True))
+    _, r = insights({}, risk={"level": "1-low"})
+    check("an asset outside the top tier with nothing to act on still says so", r, [no_action])
+
+    def user(level):
+        return m._derive_insights({"type": "user", "risk": {"level": level, "ranking": 99, "factors": []},
+                                   "threats": {}, "identity": {"emails": []}, "linkedAssets": [],
+                                   "stability": {}, "posture": {"nonCompliance": [], "mfa": []}})
+
+    f, r = user("3-high")
+    check("a top-tier user with nothing else is not told no action either",
+          (any("top risk tier" in x for x in f), no_action in r, "driving this user's risk score" in r[0]),
+          (True, False, True))
+    check("a user outside the top tier with nothing to act on still says so", user("1-low")[1], [no_action])
+
 
 def test_linked_assets_cap(m, monkeypatch):
     """A user profile's `linkedAssets` is unbounded -- measured live, one identity with 30 linked
@@ -6678,8 +6723,8 @@ def test_data_currency(m, monkeypatch, tmp_path, capsys):
     # Every top-level verb is classified, so a new one fails here until someone decides.
     src = open(MERIDIAN_PY, encoding="utf-8").read()
     declared = set(re.findall(r'\bsub\.add_parser\("([a-z-]+)"', src))
-    stamped = {"top", "list", "summary", "profile", "compare", "hr", "controls", "connectors", "connect",
-               "digest", "asof"}
+    stamped = {"top", "list", "summary", "profile", "compare", "hr", "controls", "worklist", "connectors",
+               "connect", "digest", "asof"}
     # Not LDG reads: config, metadata, diagnostics, updates, rendering of an input file, and the raw
     # passthrough (SKILL.md treats `api` output as currency-unknown). The local-history verbs are
     # historical by definition and get their own labels in phase 2 of design/data-currency.md.

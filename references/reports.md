@@ -65,6 +65,10 @@ for print-to-PDF and falls back to writing branded HTML when none is found.
     only a multi-subject document emits, so a single-profile report is byte-identical to before the
     feature existed apart from two grouping wrappers. Don't unscope those rules to "tidy up" — that
     silently restyles every existing single-asset report.
+  - **A `worklist --json-out` file has its own layout**: a summary, then one section per group on
+    its own page, and every group says whether the list is whole. A record is one row, and
+    `--detail` prints its findings and recommended actions under it. On any other input `--detail`
+    is refused. Read [worklist.md](worklist.md) before drawing one.
   - **Don't try to shave the ~3s.** It is ~2.5s of Chrome startup, measured on a *trivial* page, and
     startup flags don't move it (`--no-first-run --disable-extensions --disable-sync` and friends
     measured 2557ms against 2551ms). HTML assembly is ~8ms including the 478KB of embedded font data

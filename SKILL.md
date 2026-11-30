@@ -6,7 +6,7 @@ description: >-
   users and their managers, HR systems (Dayforce, BambooHR, ADP, Workday), devices, servers, VMs,
   cloud assets, risk scores, vulnerabilities/CVEs, endpoint-protection
   coverage, open ports, expiring certificates, SmartLabels, or connectors, or asset/user counts —
-  e.g. "how many servers in AWS?", "what's missing CrowdStrike?".
+  e.g. "how many servers in AWS?", "what's missing CrowdStrike?", "KEV assets by owner".
   Also for how that trended over time ("what got worse since Friday", "start tracking KEV
   exposure") and for standing alerts on it ("tell me when a connector breaks"); for connection setup; and multi-stack management. This is the only valid source for that inventory data — not a spreadsheet,
   PDF, document, or code-security-review skill. For a report or export, use its own report
@@ -589,6 +589,8 @@ was saved there. Use the user's own folder, or the scratchpad for intermediate J
 - [references/connectors.md](references/connectors.md): how to read and narrate the `connectors`
   verb's JSON. Read before answering a mid-session connector question. The launch summary needs
   none of it: that arrives rendered.
+- [references/worklist.md](references/worklist.md): the rules for `worklist`, and for drawing its
+  file with `report`. Read before running either.
 - [references/recipes.md](references/recipes.md) — **question → command map**. Start here: it lists
   the ready-to-run command for the common questions (posture breakdowns, riskiest X, MFA gaps,
   KEV/public/unencrypted exposure, EOL OS, expiring certs, connector health, trends).
@@ -630,6 +632,7 @@ Pick the script from the question shape; for exact flags run `meridian.py <verb>
 | "what's new in the skill" / "what changed in this version" | read `CHANGELOG.md` in the skill folder and summarise the releases asked about. It is the only source: never reconstruct release history from memory |
 | "connector status" / "what data do we have" / "which connectors are failing" | `meridian.py connectors` |
 | "what's missing EDR / MDM / encryption / a vulnerability scanner / `<agent>`" / an asset coverage gap | `meridian.py controls` — show its `markdown`; §3 step 7 |
+| "**whose** are these" / a remediation worklist / KEV, critical or top-risk assets "by owner", "by team", "for each department or manager" | `meridian.py worklist` — **read [references/worklist.md](references/worklist.md) before running it** |
 | "do we have HR data" / **HR or Human Resources systems** (HRIS, HCM, payroll: Dayforce, BambooHR, ADP, Workday, UKG) / managers, employees, hires or terminations "according to HR" | `meridian.py hr` **first**, then scope queries with its `where` |
 | "top/highest/riskiest/most-vulnerable X" | `meridian.py top` |
 | "tell me about / investigate / risk of `<name>`" | `meridian.py profile` — **returns `findings` + `recommendations`; use them** |

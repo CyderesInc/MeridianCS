@@ -189,3 +189,43 @@ svg .legend-label { fill: var(--ink2); /* on: pageBg */ }
    overflowed into the neighbouring one. Span both columns instead of wrapping the id. */
 .pbody.cols > .assetbox { column-span: all; margin: 2px 0 0; }
 .pbody.cols > .assetbox .section-label { margin-top: 4px; }
+
+/* ---- Owner worklist (`report` on the file `worklist --json-out` writes) -------------------------
+   Every rule here is scoped to .wl, which only the worklist renderer emits, so every other report
+   shape renders exactly as before. No rule here sets the colour of any text: a worklist's text
+   uses the classes above (the subject banner, the callouts, the severity words, the lists), so the
+   contrast pairs a theme is checked against are the ones it already had. The banner for a list
+   that is not whole is the fixed warning surface, .callout.unstable.                             */
+
+/* One group per page, so the document can be split by hand and each part stands alone. */
+.wl .wl-group { break-before: page; page-break-before: always; }
+.wl .wl-whole { font-size: 12.5px; margin: 14px 0 0; }
+.wl .wl-flag { font-size: 12px; }
+.wl .wl-group .wl-flag { margin: 0 0 10px; }
+.wl .subject { margin-top: 0; }
+.wl .subject .v { word-break: break-word; }
+.wl .subject .sub { white-space: normal; font-size: 11px; }
+.wl .wl-ctx { font-size: 10.5px; margin: 6px 0 10px; }
+.wl .wl-more { white-space: nowrap; font-size: 10px; }
+/* The summary tables lead with words, not a rank, so the narrow first column the row tables use
+   would wrap them. */
+.wl table:not(.wl-rows) thead th:first-child, .wl table:not(.wl-rows) tbody td:first-child { width: auto; white-space: nowrap; }
+.wl table.wl-rows td.name { min-width: 130px; }
+/* The header row that names the group again on every page its table runs to. It carries a
+   customer's own label, so it is not upper-cased like a column heading. */
+.wl table.wl-rows tr.wl-run th { text-transform: none; letter-spacing: 0; white-space: normal; border-bottom: 0; padding-bottom: 0; font-size: 10px; }
+
+/* A record is one row, kept whole on a page. */
+.wl table.wl-rows tr { break-inside: avoid; page-break-inside: avoid; }
+/* With --detail a record is two rows in a <tbody> of its own: its fields, then what to do about
+   it. The pair stays on one page, and the second row takes the table's own alternate tint. */
+.wl table.wl-detail tbody { break-inside: avoid; page-break-inside: avoid; }
+.wl table.wl-detail tr.wl-rec td { border-bottom: 0; padding-bottom: 4px; vertical-align: top; }
+.wl table.wl-detail tr.wl-why td { padding-top: 5px; padding-bottom: 7px; }
+.wl .wl-pair { display: flex; gap: 22px; }
+.wl .wl-pair > div { flex: 1; min-width: 0; }
+.wl .wl-pair .section-label { margin: 0 0 3px; font-size: 9px; }
+.wl .wl-pair .section-label::before { width: 12px; height: 2px; }
+.wl .wl-pair ul.insights, .wl .wl-pair ol.recs { margin: 0; padding-left: 16px; }
+.wl .wl-pair li { margin-bottom: 2px; font-size: 10.5px; line-height: 1.35; }
+.wl .wl-pair p { margin: 0; font-size: 10.5px; }

@@ -15,6 +15,7 @@ within the API's 60-requests-a-minute limit, and answers in prose with severity 
 | | Ask things like | Verbs behind it |
 |---|---|---|
 | **Answer** | "how many servers are in AWS?", "what's missing CrowdStrike?", "break assets down by risk level", "certificates expiring in the next 30 days" | `list`, `summary`, `top`, `controls` |
+| **Hand out the work** | "which teams own our known-exploited assets?", "give each department its list" | `worklist` |
 | **Investigate** | "investigate &lt;person&gt;", "compare these two laptops" | `profile`, `compare` |
 | **Use your own terms** | "what's in PCI scope?", "do we have HR data?" | `labels`, `hr` |
 | **Track over time** | "start tracking KEV exposure", "what got worse since Friday?" | `metrics`, `snapshot`, `trend`, `schedule` |
@@ -622,7 +623,7 @@ evals/                the automated test suite, plus prompt-level checks in eval
 | Area | Verbs |
 |---|---|
 | Connection | `connect` (run first every session), `asof` (how current the data is), `check` (what the token can do), `stacks` |
-| Questions | `list`, `summary`, `top`, `profile`, `compare`, `controls`, `labels`, `hr`, `connectors`, `refresh-fields`, `api` (raw calls, paced under the rate limit) |
+| Questions | `list`, `summary`, `top`, `profile`, `compare`, `controls`, `worklist`, `labels`, `hr`, `connectors`, `refresh-fields`, `api` (raw calls, paced under the rate limit) |
 | History | `snapshot`, `snapshots`, `trend`, `metrics`, `alerts`, `schedule`, `digest` |
 | Output | `report` |
 | Maintenance | `selfupdate` |

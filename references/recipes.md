@@ -20,6 +20,7 @@ carries none on purpose, because a copy of the flags drifts behind the code.
 - **compare** — two entities side by side
 - **list** — everything matching a filter, or just the count
 - **summary** — group-by breakdown, or whole-stack totals
+- **worklist** — one exposure's assets grouped by who owns them, to hand to each team
 - **check** — token capability preflight
 - **refresh-fields** — cache and search this stack's fields
 - **labels** — the customer's own SmartLabels
@@ -117,6 +118,23 @@ python scripts/meridian.py controls --control edr --population "Lucidum_Asset_Ty
   hold: one query inside a deduplicated population, `sourcetype not in List <values>` for the gap,
   the complement `in` as a check that the two add up, and the exact `sourcetype` values confirmed
   first, because a value matching nothing returns 0 records and reads as "none anywhere".
+
+## Whose is it (owner worklist)
+
+**Read [worklist.md](worklist.md) first.** It has what to say with the list, and when there is no
+list. `<out-dir>` is the user's own folder and `<scratch>` the session scratchpad.
+
+- "Which teams own our known-exploited assets?" / "give each department its list to fix" →
+
+  ```bash
+  python scripts/meridian.py worklist --exposure kev --out "<out-dir>/kev.csv" --json-out <scratch>/kev.json
+  python scripts/meridian.py report --input <scratch>/kev.json --out "<out-dir>/KEV-Worklist.pdf"
+  ```
+
+- "One file per team" → add `--split-dir "<out-dir>/kev-by-team"`, a new folder for each run.
+- "By manager" / "by owner" / by one of their own labels → `--by manager`, `--by owner`, `--by <field>`.
+- Critical vulnerabilities, or the top risk tier → `--exposure critical`, `--exposure risk`.
+- "How big would that be?" → `--count-only`, which reads no record.
 
 ## Identity / hygiene
 
