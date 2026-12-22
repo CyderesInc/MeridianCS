@@ -42,6 +42,14 @@ failure, so the skill is built to show the limits of each answer:
 
 ## Install
 
+**Setting it up for the first time?**
+[`Cyderes-Meridian-Getting-Started.pdf`](docs/Cyderes-Meridian-Getting-Started.pdf) walks a Mac or
+Windows user through the steps below one command at a time, with what to do when one fails.
+
+**Explaining it to someone else?**
+[`Cyderes-MeridianCS-Brief.pdf`](docs/Cyderes-MeridianCS-Brief.pdf) is a three-page brief: what the
+skill does, sample questions, and what each role gets from it.
+
 ### Prerequisites
 
 | | |
@@ -649,7 +657,8 @@ Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) an
   brand assets (wordmark artwork, Brand Style Guide palette and typography) are **not part of this
   distribution**, for a further reason: with the wordmarks present, anyone could generate an
   authentic-looking Cyderes-branded risk report. The report path falls back to neutral, unbranded
-  styling on its own, and asserts no brand in text either.
+  styling on its own, and asserts no brand in text either. The two PDFs under `docs/` are finished
+  Cyderes documents and display its wordmarks; they grant no right to use, extract or reproduce them.
 
 ## Contributing
 

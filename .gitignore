@@ -24,6 +24,10 @@ fields.*.json
 !Cyderes-Meridian-Skill-Guide.pdf
 !Cyderes-Meridian-Skill-Enhancements.pdf
 !Cyderes-MeridianCS-Brief.pdf
+# ...and the two the public repository publishes (make-public.py's PUBLISHED_PDFS). They are in no
+# package. Regenerate with `make-brief.py` / `make-getting-started.py`.
+!docs/Cyderes-MeridianCS-Brief.pdf
+!docs/Cyderes-Meridian-Getting-Started.pdf
 
 # Outputs a verb wrote into the skill folder: `> top.json`, `--format csv --out x.csv`. They carry
 # the same personal data as the PDFs, and `git add -A` (the shipping flow) would commit them. Root

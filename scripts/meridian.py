@@ -851,6 +851,83 @@ RESCACHE_MAX_ENTRIES = 200     # keep the file small; oldest-first eviction
 RESCACHE_SCHEMA = 1
 
 
+def _rescache_lifetimes():
+    """How long each kind of entry is served, which is also how long it stays in the file.
+
+    Until 2026-12-21 an entry was served for its TTL and then kept: nothing removed one by age, only
+    by count, so a 15-minute breakdown sat on disk until 200 newer entries pushed it out. A
+    function, not a table, because LDG_FAILED_CACHE_TTL is defined further down.
+    test_every_cache_kind_has_a_lifetime fails for a kind this file uses and this does not name."""
+    return {"summary_by": RESCACHE_TTL, "connectors": RESCACHE_CONNECTOR_TTL,
+            "ldg_failed": LDG_FAILED_CACHE_TTL}
+
+
+# A breakdown by a field that names people is a list of people, and that list is answered and never
+# written here: `summary --by Owner_Manager` used to leave every manager's name in this file. The
+# test is the field's own name, because nothing in the API says what a field holds. Deliberately
+# broad: a field wrongly taken for one of these costs a second measurement inside 15 minutes, and
+# one wrongly passed leaves names on disk. Asset and cloud-account names are not people.
+_PERSON_FIELD_WORDS = frozenset((
+    "owner", "owners", "manager", "managers", "user", "users", "username", "email", "emails", "mail",
+    "employee", "employees", "member", "members", "assignee", "contact", "contacts", "custodian",
+    "supervisor", "requester", "login", "upn", "person", "displayname"))
+# ...unless the name ends in a word that says the value describes the person and is not one:
+# Owner_Department, Owner_Type, <source>_user_Status, User_Agent.
+_PERSON_FIELD_ATTRIBUTES = frozenset(("department", "type", "status", "sourcetype", "sources", "agent", "count"))
+_NEVER_A_NAME_TYPES = frozenset(("Binary", "Integer", "Float", "Datetime"))
+_EMAIL_SHAPE_RE = re.compile(r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}")
+
+
+def _names_people(field, ftype=None):
+    """Whether a field's values are people or their accounts, judged by its name (and its type,
+    when known: a yes/no or a number names nobody, whatever it is called)."""
+    if ftype in _NEVER_A_NAME_TYPES:
+        return False
+    words = re.findall(r"[a-z]+", str(field or "").lower())
+    while words and words[-1] == "smartlabel":
+        words.pop()
+    if not words or words[-1] in _PERSON_FIELD_ATTRIBUTES:
+        return False
+    return words[-1] == "account" or bool(_PERSON_FIELD_WORDS.intersection(words))
+
+
+def _breakdown_names_people(out):
+    """Whether a `summary --by` result is a list of people: by its field, or, for a field whose name
+    says nothing, by a group value shaped like an email address."""
+    if not isinstance(out, dict):
+        return False
+    if _names_people(out.get("by"), out.get("fieldType")):
+        return True
+    return any(isinstance(g, dict) and isinstance(g.get("value"), str) and _EMAIL_SHAPE_RE.search(g["value"])
+               for g in out.get("groups") or [])
+
+
+def _rescache_prune(entries, now=None):
+    """Remove every entry that can no longer be served, and any breakdown that names people (one an
+    earlier version wrote). Returns how many went.
+
+    An entry dated further ahead than its lifetime goes too: a clock moved, it can never be served
+    (rescache_get calls a negative age a miss), and it would otherwise outlive everything. A kind
+    this version does not know is given the shortest lifetime."""
+    now = time.time() if now is None else now
+    life = _rescache_lifetimes()
+    gone = []
+    for key, rec in entries.items():
+        if not isinstance(rec, dict):
+            gone.append(key)
+            continue
+        ttl = life.get(rec.get("kind"), RESCACHE_TTL)
+        try:
+            age = now - float(rec.get("at") or 0)
+        except (TypeError, ValueError):
+            age = ttl
+        if not -ttl < age < ttl or (rec.get("kind") == "summary_by" and _breakdown_names_people(rec.get("value"))):
+            gone.append(key)
+    for key in gone:
+        entries.pop(key, None)
+    return len(gone)
+
+
 def _rescache_path():
     fqdn, _, _ = load_config()
     return os.path.join(CFG_DIR, "rescache.%s.json" % re.sub(r"[^A-Za-z0-9._-]", "_", fqdn))
@@ -891,7 +968,19 @@ def rescache_get(kind, ttl, **parts):
     if rescache_disabled():
         return None, None
     try:
-        rec = (_rescache_read().get("entries") or {}).get(_rescache_key(kind, **parts))
+        data = _rescache_read()
+        entries = data.get("entries")
+        if not isinstance(entries, dict):
+            return None, None
+        # Cleared on a read as well as a write, and before the lookup. A read is what every session
+        # starts with (the coverage block), so an expired entry lasts until the skill is next used
+        # and not until something happens to be cached. Written only when something went.
+        if _rescache_prune(entries):
+            try:
+                _private_write(_rescache_path(), data)
+            except Exception:
+                pass
+        rec = entries.get(_rescache_key(kind, **parts))
         if not isinstance(rec, dict):
             return None, None
         age = time.time() - (rec.get("at") or 0)
@@ -919,6 +1008,7 @@ def rescache_put(kind, value, scope=None, **parts):
         if scope is not None:
             rec["scope"] = scope
         entries[_rescache_key(kind, **parts)] = rec
+        _rescache_prune(entries)    # by age first: the count below is only a ceiling on the file's size
         if len(entries) > RESCACHE_MAX_ENTRIES:
             for k in sorted(entries, key=lambda k: entries[k].get("at") or 0)[:len(entries) - RESCACHE_MAX_ENTRIES]:
                 entries.pop(k, None)
@@ -2294,6 +2384,48 @@ def flag_suspicious(payload, rowkey):
     return payload
 
 
+def _owner_only(path):
+    """Leave an existing export readable by its owner alone. POSIX only: on Windows chmod toggles
+    read-only and the profile folder's ACLs are the protection. Best-effort, for a file this user
+    does not own."""
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _child_private():
+    """Extra subprocess arguments for a child that writes an export itself (the browser printing a
+    PDF): a umask under which what it creates is its owner's alone. POSIX only."""
+    return {"umask": 0o077} if os.name == "posix" else {}
+
+
+def _export_open(path, mode="w", **kw):
+    """Open an export for writing: created 0600, and tightened if it was already there.
+
+    Every export holds the records the answer was about: names, owners, exposed assets. A plain
+    open() made each one readable by every local user under the default POSIX umask (0644), while
+    the caches of the same data under ~/.meridian are 0600 in a 0700 folder. An existing file is
+    tightened as well as truncated, because the usual existing file is the last run's export, and
+    one an earlier version wrote is 0644. Whoever shares the file afterwards does so on purpose.
+
+    O_BINARY where it exists: without it Windows opens the descriptor in text mode and translates
+    newlines a second time under the text layer, which is what would change the bytes a plain
+    open() wrote. With it the bytes are the same as before on every platform."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        if os.name == "posix":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        return os.fdopen(fd, mode, **kw)
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def write_csv_file(path, cols, flat):
     """Write rows already flattened by _csv_cell as one spreadsheet file, header first.
 
@@ -2301,7 +2433,7 @@ def write_csv_file(path, cols, flat):
     in an asset name. The BOM is what makes a double-click open correctly. The header goes through
     _csv_cell like any cell. One function, so a file `worklist --split-dir` writes cannot differ in
     encoding or in the formula guard from the one `--out` writes."""
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+    with _export_open(path, newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writerow({c: _csv_cell(c) for c in cols}); w.writerows(flat)
 
@@ -3861,7 +3993,13 @@ def summary_cache_put(out, table, by, where, rebuilt):
 
     `complete` present means the coverage question was answered, either way. Absent means the check
     itself could not run, and caching that would fix an unanswered question in place for the TTL. An
-    unknown without-field count is the same kind of unanswered question. No stamp, no cache."""
+    unknown without-field count is the same kind of unanswered question. No stamp, no cache.
+
+    **A breakdown that names people is never kept** (_breakdown_names_people): its groups are the
+    names. It is measured again when asked again, and the answer is the same either way. A `where`
+    that names a person is no reason to skip: the entry holds the groups, and its key is a hash."""
+    if _breakdown_names_people(out):
+        return
     if "complete" in out and rebuilt and not out.get("whereTotalUnavailable"):
         rescache_put("summary_by", out, scope=_summary_scope(table, by, where),
                      table=table, by=by, where=sorted(where or []), rebuilt=rebuilt)
@@ -9359,10 +9497,11 @@ def _print_to_pdf(browser, tmp_html, out):
            "--print-to-pdf=%s" % os.path.abspath(out), file_url]
     try:
         try:
-            subprocess.run(cmd, timeout=60, capture_output=True, check=True, env=_child_env())
+            subprocess.run(cmd, timeout=60, capture_output=True, check=True, env=_child_env(),
+                           **_child_private())
         except Exception:
             cmd[1] = "--headless"  # older headless flag
-            subprocess.run(cmd, timeout=60, capture_output=True, env=_child_env())
+            subprocess.run(cmd, timeout=60, capture_output=True, env=_child_env(), **_child_private())
     finally:
         shutil.rmtree(profile, ignore_errors=True)
 
@@ -9495,14 +9634,14 @@ def _write_report(a, default_title, subtitle, statcards, body, section_label="",
 
     out = a.out
     if a.html or out.lower().endswith(".html"):
-        with open(out, "w", encoding="utf-8") as f:
+        with _export_open(out, encoding="utf-8") as f:
             f.write(html)
         jout(dict({"written": os.path.abspath(out), "format": "html", "theme": _theme_summary()}, **extra)); return
 
     # Render to PDF via headless Chrome/Edge.
     browser = _find_browser()
     tmp_html = out + ".tmp.html"
-    with open(tmp_html, "w", encoding="utf-8") as f:
+    with _export_open(tmp_html, encoding="utf-8") as f:
         f.write(html)
     if not browser:
         os.replace(tmp_html, out + ".html")
@@ -9524,10 +9663,11 @@ def _write_report(a, default_title, subtitle, statcards, body, section_label="",
         except OSError:
             pass
     if ok:
+        _owner_only(out)    # the browser wrote it; its umask covers a new file, this an existing one
         jout(dict({"written": os.path.abspath(out), "format": "pdf", "renderer": os.path.basename(browser),
                    "theme": _theme_summary()}, **extra))
     else:
-        with open(out + ".html", "w", encoding="utf-8") as f:
+        with _export_open(out + ".html", encoding="utf-8") as f:
             f.write(html)
         jout(dict({"written": os.path.abspath(out + ".html"), "format": "html",
                    "note": "PDF conversion failed; wrote HTML.", "theme": _theme_summary()}, **extra))
@@ -12005,7 +12145,7 @@ def _worklist_split(out, columns, folder):
     written, index = [], []
     try:
         if made_folder:
-            os.mkdir(folder)
+            os.mkdir(folder, 0o700)     # one file per owner: the names alone say who is on the list
         for i, g in enumerate(groups, 1):
             label = g.get("group")
             name = "%0*d-%s.csv" % (width, i, _worklist_file_label(_worklist_group_text(label)))
@@ -12497,7 +12637,7 @@ def cmd_worklist(a):
         # and a run that ends there should not have written the other files.
         printed["split"] = _worklist_split(out, columns, split_dir)
     if json_out:
-        with open(json_out, "w", encoding="utf-8") as f:
+        with _export_open(json_out, encoding="utf-8") as f:
             json.dump(out, f, indent=1)
         printed["jsonOut"] = os.path.abspath(json_out)
     if json_out or csv_out or split_dir:

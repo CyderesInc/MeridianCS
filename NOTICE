@@ -50,6 +50,13 @@ anyone could generate an authentic-looking Cyderes-branded risk report. A build
 produced without them falls back to neutral, unbranded styling; see
 scripts/make-public.py.
 
+The public repository does carry two finished Cyderes documents under docs/, a
+getting-started guide and a product brief, and both display the Cyderes and
+Meridian wordmarks. They are Cyderes publications about its own product. The
+brand asset files themselves remain excluded as described above, and nothing
+in those two documents grants any right to use, extract or reproduce the marks
+they display.
+
 
 ================================================================================
 THIRD-PARTY COMPONENTS

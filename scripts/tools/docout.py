@@ -47,7 +47,8 @@ def render(name, *, title, subtitle, prose_css, body, footer, confidentiality, b
         brand=meridian._load_css() + "\n" + brand_palette(), prose=prose_css, wordmark=meridian._logo_svg(),
         product=meridian._meridian_svg(), badge=badge, body=body, footer=footer,
         confidentiality=confidentiality)
-    out = os.path.join(SKILL, name)
+    out = os.path.join(SKILL, *name.split("/"))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
     print_pdf(html, out)
     print("PDF: %s (%d bytes)" % (out, os.path.getsize(out)))
 

@@ -7901,6 +7901,13 @@ def test_trademark_notice():
           "does NOT" in notice and "section 6" in notice, True)
     check("... and still excludes brand assets from public builds",
           "NOT licensed for redistribution" in notice, True)
+    # Two finished documents are published with their wordmarks (2026-12-17). NOTICE said brand
+    # artwork was excluded from public distributions without exception, which those two made untrue,
+    # so it names them. Both halves: that they are there, and that they grant nothing.
+    check("... names the two documents the public repository does carry",
+          "two finished Cyderes documents under docs/" in notice, True)
+    check("... and says they grant no right to the marks they display",
+          "grants any right to use, extract or reproduce the marks" in notice, True)
 
     for stale in ("respective owner", "nominative fair use", "independent API client",
                   "does not imply any"):

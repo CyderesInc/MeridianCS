@@ -264,12 +264,21 @@ costs: a new session started shortly after the last.
 `--refresh` on `connect`/`connectors`/`summary`/`digest` bypasses; `MERIDIAN_NO_CACHE=1` disables
 read and write entirely; `refresh-fields` drops the file.
 
-**Six rules, each of which exists because breaking it is silent:**
+**Seven rules, each of which exists because breaking it is silent:**
 
 - **Aggregates only, never record rows.** `list`/`top`/`profile` payloads are not cached — they carry
   the real customer PII (names, departments, leaked-credential counts, per-CVE detail) and CLAUDE.md's
   rule is that raw responses are not persisted. Written via `_private_write`, so 0600 and atomic: the
   connector warning messages alone contain customer hostnames.
+- **Nothing that names people, and nothing past its lifetime.** A breakdown by a field whose values
+  are people or their accounts is an aggregate whose groups *are* the names, so it is answered and
+  never written. `_names_people()` judges by the field's own name (owner, manager, user, email and
+  the like; a name ending in department, type or status describes a person and is kept), because
+  nothing in the API says what a field holds, and a group value shaped like an email address
+  catches a field whose name says nothing. It is broad on purpose: a field wrongly taken for one
+  costs a second measurement, and one wrongly passed leaves names on disk. Separately, every entry
+  is removed once it can no longer be served, on the next read or write. Before that only a count
+  of 200 removed anything, so a 15-minute entry stayed in the file long after it stopped being used.
 - **A snapshot is measured, never served.** `take_snapshot` *and* `cmd_digest --snapshot` pass
   `refresh=True`. A history row is what `trend` later compares, so a cached breakdown written under
   today's date invents a flat segment out of a value never measured that day — per `design/trends.md`
@@ -311,6 +320,18 @@ Two things this does **not** change:
 
 Add new output through `jout()` rather than a bare `print(json.dumps(...))`, or that verb quietly
 becomes the expensive one again.
+
+## Export files
+
+Everything a verb writes for the user (`--out`, `--json-out`, `--split-dir`, `report`) is opened by
+`_export_open()`: created `0600`, and tightened if it was already there. A split folder is made
+`0700`. The browser that prints a PDF is started with a `077` umask, and its file is tightened
+afterwards for the case where it already existed. These files hold the same records as the answer,
+and a plain `open()` left them readable by every local user on a POSIX machine while the caches of
+the same data were `0600`. On Windows the profile folder's ACLs are the protection, as they are for
+`~/.meridian`. The descriptor is opened binary where the platform has that flag, so the bytes are
+the ones a plain `open()` wrote. `test_nothing_writes_a_file_with_a_plain_open_unnoticed` lists the
+plain writers that remain, each inside `~/.meridian` or the update path, and fails for a new one.
 
 ## Token storage
 

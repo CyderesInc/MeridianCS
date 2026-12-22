@@ -22,7 +22,9 @@ EXCLUDE = {
     "references/.public-sync.json",
 }
 # Directories and a suffix rather than names, so a new tool or variant cannot ship by being forgotten.
-EXCLUDE_DIRS = ("evals/", "design/", ".github/", "scripts/tools/")
+# docs/ holds the PDFs the public repository publishes for people to read before they install; an
+# install has no use for them, and every self-update would download them again.
+EXCLUDE_DIRS = ("evals/", "design/", ".github/", "scripts/tools/", "docs/")
 EXCLUDE_SUFFIXES = (".public.md",)
 
 

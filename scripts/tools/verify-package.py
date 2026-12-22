@@ -24,7 +24,7 @@ REQUIRED = (
     "assets/fonts/SpaceGrotesk-OFL.txt",
     "assets/fonts/SpaceMono-OFL.txt",
 )
-REPO_ONLY_DIRS = ("design/", "evals/", ".github/", "scripts/tools/")
+REPO_ONLY_DIRS = ("design/", "evals/", ".github/", "scripts/tools/", "docs/")
 # selfupdate refuses to apply over a directory holding CLAUDE.md (install_markers), so an install
 # from a package carrying one could never update again.
 REPO_ONLY_NAMES = ("CLAUDE.md",)

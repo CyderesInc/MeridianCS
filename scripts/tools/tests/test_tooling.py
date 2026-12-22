@@ -212,3 +212,68 @@ def test_release_tags_still_trigger_the_release_job():
     """The other half of the tag split: a vX.Y.Z tag still triggers the release job. A separate
     test so the public tree, which has no release.yml, still runs the candidate-name half."""
     assert 'tags: ["v[0-9]+.[0-9]+.[0-9]+"]' in _release_workflow_code()
+
+
+def test_published_pdfs_reach_the_public_tree_and_no_package():
+    """docs/ holds the two PDFs the public repository publishes (decided 2026-12-17). People read
+    them before they install, so no package carries them: an install has no use for a guide to
+    installing, and every self-update would download both again. The three PDFs at the root ship in
+    the branded package and stay out of the public tree."""
+    mpub, mp, vp = _tool("make-public"), _tool("make-package"), _tool("verify-package")
+    assert all(rel.startswith("docs/") for rel in mpub.PUBLISHED_PDFS)
+
+    root_pdfs = [f for f in mpub.BRANDED_DOCS if f.endswith(".pdf")]
+    keep, _subs, dropped, _missing = mpub.plan(sorted(mpub.PUBLISHED_PDFS) + root_pdfs + ["SKILL.md"])
+    assert set(keep) == mpub.PUBLISHED_PDFS | {"SKILL.md"}
+    assert sorted(dropped) == sorted(root_pdfs)
+
+    # Whichever tree this runs in, both are tracked and neither is packaged.
+    assert mpub.PUBLISHED_PDFS <= set(mp.toolkit.tracked_files())
+    assert not [f for f in mp.packaged_files() if f.startswith("docs/")]
+    for rel in sorted(mpub.PUBLISHED_PDFS):
+        assert vp.member_problems(list(vp.REQUIRED) + [rel]) == ["must not ship: %s" % rel]
+
+
+def test_public_audit_refuses_a_pdf_nobody_decided_on(tmp_path):
+    """No gate here can read a PDF: the PII sweep, the tenant-figure check and the dangling-link
+    check all pass on one without looking. So the public tree holds a named list of them, and the
+    audit fails on anything else and on a listed one that is missing (README links to both)."""
+    mpub = _tool("make-public")
+    for rel in mpub.PUBLISHED_PDFS:
+        path = tmp_path.joinpath(*rel.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"%PDF-1.4")
+    assert mpub.pdf_problems(str(tmp_path)) == []
+
+    (tmp_path / "docs" / "Weekly-Posture.PDF").write_bytes(b"%PDF-1.4")
+    assert mpub.pdf_problems(str(tmp_path)) == [
+        "a PDF nobody decided to publish is in the output: docs/Weekly-Posture.PDF"]
+
+    (tmp_path / "docs" / "Weekly-Posture.PDF").unlink()
+    gone = sorted(mpub.PUBLISHED_PDFS)[0]
+    tmp_path.joinpath(*gone.split("/")).unlink()
+    assert mpub.pdf_problems(str(tmp_path)) == ["missing published PDF: %s" % gone]
+
+
+BRIEF_GENERATOR = os.path.join(TOOLS, "make-brief.py")
+
+
+@pytest.mark.skipif(not os.path.exists(BRIEF_GENERATOR), reason="make-public.py drops the generators")
+def test_public_brief_never_promises_a_branded_report():
+    """The package people download from the public repository has no Cyderes theme and renders
+    neutral reports, so the brief published beside it must not promise branded ones. The branded
+    package's brief keeps the claim, because there it is true. Both directions: a public edition
+    that still says it is refused, and the internal one has not lost it."""
+    brief = _tool("make-brief")
+    _title, body = brief.build()
+    internal, public = brief.edition(body, public=False), brief.edition(body, public=True)
+    assert "Cyderes-branded PDF" in internal and "wordmarks" in internal
+    assert not brief.BRAND_CLAIM_RE.search(public)
+    assert "[[" not in internal + public and "||" not in internal + public
+    assert len(brief.EDITION_RE.findall(body)) >= 10
+
+    with pytest.raises(SystemExit, match="brand styling"):
+        brief.edition("<p>Any answer becomes a Cyderes-branded PDF.</p>", public=True)
+    assert brief.edition("<p>Any answer becomes a Cyderes-branded PDF.</p>", public=False)
+    with pytest.raises(SystemExit, match="malformed"):
+        brief.edition("<p>a [[branded PDF||PDF</p>", public=False)

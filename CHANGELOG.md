@@ -3,6 +3,20 @@ tell you what's new in the first session after it updates. Ask "what's new in th
 at any time for the full list. To get started, see [Install](README.md#install) and
 [Connect](README.md#connect) in the README.
 
+## 2.36.1 - 2026-12-22
+
+- **A getting-started guide to hand to a colleague.** It walks through installing the skill on a Mac
+  or on Windows, connecting it to Meridian and asking the first questions, for someone who has
+  never used it.
+- **A brief on what the skill can do.** Three pages to share with someone deciding whether to use
+  it. Both are PDFs under [docs](https://github.com/CyderesInc/MeridianCS/tree/main/docs) in the
+  skill's public repository, not inside the skill.
+- **People's names are no longer kept on disk.** A breakdown by owner, manager or user is answered
+  and not saved, so asking again takes as long as the first time. Other saved answers are now
+  deleted when they expire.
+- **Files the skill writes are readable only by you.** On macOS and Linux, a spreadsheet or report
+  it wrote could be read by other accounts on the same computer. Nothing changes on Windows.
+
 ## 2.36.0 - 2026-11-30
 
 - **Find out whose it is.** Ask which teams own the assets with a known-exploited vulnerability, a

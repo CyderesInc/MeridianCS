@@ -27,8 +27,18 @@ fallback, so the derived tree's report path is covered by the same suite as ever
 The four **fonts stay**: they are SIL OFL 1.1, explicitly redistributable, and are not Cyderes
 brand assets -- they are the Brand Style Guide's *public alternates* to the proprietary PX Grotesk.
 
-**The three branded PDFs and their generators.** `make-brief.py` is customer-facing commercial
-positioning and `make-impact.py` is internal stakeholder reporting; neither is part of the tool.
+**The three branded PDFs at the repo root and all four generators.** They ship inside the branded
+package and describe it: the brief there promises Cyderes-branded reports, which the public package
+cannot produce. The generators need the bundled theme, so they could not run in the derived tree.
+
+**Two PDFs are published, and only those two** (`PUBLISHED_PDFS`, decided 2026-12-17,
+`design/oss-release.md`): the getting-started guide, which already sent its reader to the public
+release page, and the public edition of the brief, which `make-brief.py` renders without the
+branded-report claims. Both carry the Cyderes and Meridian wordmarks, as Cyderes' own documents
+about its own product. That is an exception for two finished documents, not for the theme: the
+wordmark files, the palette and the generators still stay out, so the public tree still cannot
+render anything in Cyderes styling. The audit refuses any other PDF, because a PDF is the one
+file type nothing here can read -- every text check passes on it without looking.
 
 **`CLAUDE.md` and `design/`.** Internal engineering record -- candid about shipped defects and
 parked decisions. Useful to a contributor, but that is a publishing decision to make deliberately
@@ -113,6 +123,14 @@ BRANDED_DOCS = {
     "scripts/tools/make-impact.py",
     "scripts/tools/make-brief.py",
     "scripts/tools/make-getting-started.py",
+}
+
+# The only PDFs the public tree may hold, and it must hold both: README.public.md links to them.
+# Adding one here is a publication decision about a file no gate can read, so it is a named list
+# and not the docs/ prefix.
+PUBLISHED_PDFS = {
+    "docs/Cyderes-MeridianCS-Brief.pdf",
+    "docs/Cyderes-Meridian-Getting-Started.pdf",
 }
 
 INTERNAL_DOCS = {"CLAUDE.md"}
@@ -286,6 +304,8 @@ def audit(target):
         if os.path.exists(os.path.join(target, rel)):
             problems.append("brand asset survived into the output: %s" % rel)
 
+    problems += pdf_problems(target)
+
     for root, _dirs, names in os.walk(target):
         for name in names:
             if not name.lower().endswith(PII.TEXT_SUFFIXES):
@@ -342,6 +362,18 @@ def audit(target):
         problems.append("design/known-identifiers.json is unreadable, so the regression guard and "
                         "the tenant-figure check did not run. Derive from a full checkout.")
     return problems
+
+
+def pdf_problems(target):
+    """The output holds exactly PUBLISHED_PDFS. No check here can read a PDF, so one that was
+    never decided on would pass every other gate untouched."""
+    found = set()
+    for root, _dirs, names in os.walk(target):
+        for name in names:
+            if name.lower().endswith(".pdf"):
+                found.add(os.path.relpath(os.path.join(root, name), target).replace(os.sep, "/"))
+    return (["a PDF nobody decided to publish is in the output: %s" % rel for rel in sorted(found - PUBLISHED_PDFS)]
+            + ["missing published PDF: %s" % rel for rel in sorted(PUBLISHED_PDFS - found)])
 
 
 def main():
